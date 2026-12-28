@@ -6,3 +6,4 @@ node_modules/
 *.tsbuildinfo
 lib/**/*.map
 .DS_Store
+test-results
