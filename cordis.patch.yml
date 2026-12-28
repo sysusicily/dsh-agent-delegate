@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-agent-delegate
+      name: '@sysusicily/dsh-agent-delegate'

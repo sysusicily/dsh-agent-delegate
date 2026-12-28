@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent Delegate",
+    "description": "Explicitly delegate DSH tasks to locally installed AI agents (WorkBuddy, Claude Code, Codex CLI, Cursor Agent, Antigravity, Qwen Code, Doubao CLI, and custom ACP/CLIs) with live streaming steps, inline approval, diff preview, and session resume."
+  }
+}

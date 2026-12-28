@@ -1,0 +1,448 @@
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import type {
+  AgentCapabilities,
+  LocalAgentProbeStatus,
+  PermissionMode,
+  RunMetrics,
+  UaepToolKind,
+} from '../../shared/protocol.js'
+import type { BridgeRuntime } from '../bridge-runtime.js'
+import { runViaAcp } from './acp-client.js'
+import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+
+const execFileAsync = promisify(execFile)
+
+export interface ClaudeAdapterOptions {
+  binary?: string
+  bridgeRuntime?: BridgeRuntime
+  /** Force native stream-json mode (useful when testing native fallback directly). */
+  preferNative?: boolean
+}
+
+function mapClaudeToolKind(name: string): UaepToolKind {
+  const n = name.toLowerCase()
+  if (n.includes('read') || n.includes('view')) return 'read'
+  if (n.includes('edit') || n.includes('write') || n.includes('multi')) return 'edit'
+  if (n.includes('bash') || n.includes('shell') || n.includes('exec')) return 'shell'
+  if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('web')) return 'search'
+  if (n.startsWith('mcp__')) return 'mcp'
+  return 'other'
+}
+
+export function buildClaudeCliArgs(input: {
+  prompt: string
+  permissionMode: PermissionMode
+  resumeSessionId?: string
+  model?: string
+}): string[] {
+  const args = ['-p', input.prompt, '--output-format', 'stream-json', '--verbose']
+  if (input.permissionMode === 'readonly') {
+    args.push('--permission-mode', 'plan')
+  } else if (input.permissionMode === 'auto') {
+    args.push('--permission-mode', 'acceptEdits')
+  }
+  if (input.resumeSessionId) {
+    args.push('--resume', input.resumeSessionId)
+  }
+  if (input.model) {
+    args.push('--model', input.model)
+  }
+  return args
+}
+
+export class ClaudeAdapter implements LocalAgentAdapter {
+  readonly id = 'claude' as const
+  readonly displayName = 'Claude Code'
+  readonly capabilities: AgentCapabilities = {
+    streaming: true,
+    resume: true,
+    approvalBridge: true,
+    readonlySandbox: true,
+  }
+
+  private readonly binary: string
+  private readonly bridgeRuntime?: BridgeRuntime
+  private readonly preferNative: boolean
+
+  constructor(options: ClaudeAdapterOptions = {}) {
+    this.binary = options.binary ?? 'claude'
+    this.bridgeRuntime = options.bridgeRuntime
+    this.preferNative = options.preferNative ?? false
+  }
+
+  async probe(signal: AbortSignal): Promise<LocalAgentProbeStatus> {
+    const t0 = Date.now()
+    const bridge = this.bridgeRuntime
+      ? await this.bridgeRuntime.resolve('claude')
+      : { tier: 'native-fallback' as const, reason: 'No bridge runtime' }
+
+    const executablePath = await whichBinary(this.binary, signal)
+    if (!executablePath) {
+      return {
+        id: this.id,
+        displayName: this.displayName,
+        state: 'not-installed',
+        bridgeTier: bridge.tier,
+        capabilities: this.capabilities,
+        installHint: 'npm install -g @anthropic-ai/claude-code',
+        loginHint: 'claude login',
+        probedAt: new Date().toISOString(),
+        latencyMs: Date.now() - t0,
+      }
+    }
+
+    let version: string | undefined
+    try {
+      const { stdout } = await execFileAsync(executablePath, ['--version'], { signal, encoding: 'utf8' })
+      version = stdout.trim().split(/\s+/)[0] || stdout.trim()
+    } catch (err) {
+      if (signal.aborted) {
+        return {
+          id: this.id,
+          displayName: this.displayName,
+          state: 'unavailable',
+          executablePath,
+          bridgeTier: bridge.tier,
+          capabilities: this.capabilities,
+          diagnostic: 'Probe timed out (> 5000ms)',
+          probedAt: new Date().toISOString(),
+          latencyMs: Date.now() - t0,
+        }
+      }
+      return {
+        id: this.id,
+        displayName: this.displayName,
+        state: 'unavailable',
+        executablePath,
+        bridgeTier: bridge.tier,
+        capabilities: this.capabilities,
+        diagnostic: err instanceof Error ? err.message : String(err),
+        probedAt: new Date().toISOString(),
+        latencyMs: Date.now() - t0,
+      }
+    }
+
+    const authenticated = await checkClaudeAuth(executablePath, signal)
+    return {
+      id: this.id,
+      displayName: this.displayName,
+      state: authenticated ? 'ready' : 'needs-auth',
+      executablePath,
+      version,
+      defaultModel: 'claude-sonnet-4-6',
+      bridgeTier: bridge.tier,
+      bridgePackage: bridge.tier === 'native-fallback' ? bridge.installablePackage : bridge.packageName,
+      bridgeInstallable: bridge.tier === 'native-fallback' && Boolean(bridge.installablePackage),
+      capabilities: this.capabilities,
+      installHint: 'npm install -g @anthropic-ai/claude-code',
+      loginHint: 'claude login',
+      probedAt: new Date().toISOString(),
+      latencyMs: Date.now() - t0,
+    }
+  }
+
+  async run(input: AdapterRunInput): Promise<AdapterRunOutcome> {
+    if (!this.preferNative && this.bridgeRuntime) {
+      const bridge = await this.bridgeRuntime.resolve('claude')
+      if (bridge.tier === 'bundled-acp' || bridge.tier === 'managed-acp') {
+        return runViaAcp(
+          { command: process.execPath, args: [bridge.entryPath], bridgeTier: bridge.tier },
+          input,
+        )
+      }
+    }
+    return this.runNativeStreamJson(input)
+  }
+
+  private async runNativeStreamJson(input: AdapterRunInput): Promise<AdapterRunOutcome> {
+    const args = buildClaudeCliArgs({
+      prompt: input.prompt,
+      permissionMode: input.permissionMode,
+      resumeSessionId: input.resumeSessionId,
+      model: input.model,
+    })
+
+    const child = spawn(this.binary, args, {
+      cwd: input.cwd,
+      env: input.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    })
+
+    let localSessionId: string | undefined = input.resumeSessionId
+    let model: string | undefined = input.model
+    let finalSummary = ''
+    let errorMsg: string | undefined
+    let errorCode: string | undefined
+    const metrics: Partial<RunMetrics> = {}
+    const toolStartTimes = new Map<string, number>()
+    const textAccumulator: string[] = []
+    let startedEmitted = false
+    const stderrChunks: string[] = []
+
+    // Serialized queue so async approval requests stay ordered with NDJSON lines
+    let lineChain = Promise.resolve()
+
+    const parser = new NdjsonLineParser(
+      (obj, rawLine) => {
+        input.onRawLine?.('stdout', rawLine)
+        lineChain = lineChain.then(() => this.handleStreamEvent(obj, {
+          input,
+          childStdin: child.stdin ?? undefined,
+          toolStartTimes,
+          textAccumulator,
+          onStarted: (sid, mdl) => {
+            if (sid) localSessionId = sid
+            if (mdl) model = mdl
+            if (!startedEmitted) {
+              startedEmitted = true
+              input.emit({ type: 'run.started', localSessionId, model, bridgeTier: 'native-fallback' })
+            }
+          },
+          onResult: (summary, usage, sid, err, code) => {
+            if (summary) finalSummary = summary
+            if (sid) localSessionId = sid
+            if (usage.inputTokens !== undefined) metrics.inputTokens = usage.inputTokens
+            if (usage.outputTokens !== undefined) metrics.outputTokens = usage.outputTokens
+            if (usage.costUsd !== undefined) metrics.costUsd = usage.costUsd
+            if (err) errorMsg = err
+            if (code) errorCode = code
+          },
+        }))
+      },
+      (rawLine) => {
+        input.onRawLine?.('stdout', rawLine)
+      },
+    )
+
+    const onAbort = () => {
+      void killProcessTree(child.pid)
+    }
+    input.signal.addEventListener('abort', onAbort, { once: true })
+
+    child.stdout?.on('data', (chunk: Buffer) => parser.push(chunk))
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
+      stderrChunks.push(text)
+      for (const line of text.split(/\r?\n/)) {
+        if (line) input.onRawLine?.('stderr', line)
+      }
+    })
+
+    const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; spawnErr?: Error }>(
+      (resolve) => {
+        child.on('error', err => resolve({ code: null, signal: null, spawnErr: err }))
+        child.on('close', (code, sig) => resolve({ code, signal: sig }))
+      },
+    )
+
+    input.signal.removeEventListener('abort', onAbort)
+    parser.flush()
+    await lineChain
+
+    if (exitResult.spawnErr) {
+      return {
+        status: 'failed',
+        summary: '',
+        error: `Failed to spawn Claude CLI (${this.binary}): ${exitResult.spawnErr.message}`,
+        errorCode: 'SPAWN_FAILED',
+      }
+    }
+
+    if (input.signal.aborted) {
+      return {
+        status: 'aborted',
+        summary: finalSummary || textAccumulator.join('').trim(),
+        localSessionId,
+        model,
+        metrics,
+      }
+    }
+
+    const stderrText = stderrChunks.join('').trim()
+    if (!errorCode && /not logged in|auth|unauthorized|please login/i.test(stderrText)) {
+      errorCode = 'AUTH_REQUIRED'
+    }
+
+    const ok = exitResult.code === 0 && !errorMsg
+    return {
+      status: ok ? 'completed' : 'failed',
+      summary: finalSummary || textAccumulator.join('').trim(),
+      error: ok ? undefined : (errorMsg || stderrText || `Claude CLI exited with code ${exitResult.code ?? exitResult.signal}`),
+      errorCode: ok ? undefined : errorCode,
+      localSessionId,
+      model,
+      metrics,
+    }
+  }
+
+  private async handleStreamEvent(
+    obj: Record<string, unknown>,
+    ctx: {
+      input: AdapterRunInput
+      childStdin?: NodeJS.WritableStream
+      toolStartTimes: Map<string, number>
+      textAccumulator: string[]
+      onStarted: (sessionId?: string, model?: string) => void
+      onResult: (
+        summary: string,
+        usage: { inputTokens?: number; outputTokens?: number; costUsd?: number },
+        sessionId?: string,
+        error?: string,
+        errorCode?: string,
+      ) => void
+    },
+  ): Promise<void> {
+    const type = String(obj.type ?? '')
+
+    if (type === 'system' && obj.subtype === 'init') {
+      ctx.onStarted(
+        typeof obj.session_id === 'string' ? obj.session_id : undefined,
+        typeof obj.model === 'string' ? obj.model : undefined,
+      )
+      return
+    }
+
+    // Inline permission prompt protocol (when bridged via --permission-prompt-tool or mock fixture)
+    if (type === 'permission_request') {
+      const action = obj.action === 'run_command' ? 'run_command' : obj.action === 'outside_cwd' ? 'outside_cwd' : 'write_file'
+      const summary = typeof obj.summary === 'string' ? obj.summary : 'Permission requested'
+      const detail = typeof obj.detail === 'string' ? obj.detail : summary
+      const decision = await ctx.input.requestApproval({ action, summary, detail })
+      try {
+        ctx.childStdin?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
+      } catch {
+        // Ignore closed stdin
+      }
+      return
+    }
+
+    if (type === 'assistant') {
+      const message = obj.message as { content?: unknown[]; model?: string } | undefined
+      if (message?.model) {
+        ctx.onStarted(typeof obj.session_id === 'string' ? obj.session_id : undefined, message.model)
+      }
+      const blocks = Array.isArray(message?.content) ? message.content : []
+      for (const rawBlock of blocks) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue
+        const block = rawBlock as Record<string, unknown>
+        if (block.type === 'thinking' && typeof block.thinking === 'string') {
+          ctx.input.emit({ type: 'thinking', text: block.thinking })
+        } else if (block.type === 'text' && typeof block.text === 'string') {
+          ctx.textAccumulator.push(block.text)
+          ctx.input.emit({ type: 'message.delta', text: block.text })
+        } else if (block.type === 'tool_use') {
+          const callId = typeof block.id === 'string' ? block.id : `tool_${Date.now()}`
+          const name = typeof block.name === 'string' ? block.name : 'tool'
+          ctx.toolStartTimes.set(callId, Date.now())
+          const inputObj = block.input as Record<string, unknown> | undefined
+          const targetPath = typeof inputObj?.file_path === 'string'
+            ? inputObj.file_path
+            : typeof inputObj?.command === 'string'
+              ? inputObj.command
+              : undefined
+          const title = targetPath ? `${name}: ${targetPath}` : name
+          ctx.input.emit({
+            type: 'tool.start',
+            callId,
+            kind: mapClaudeToolKind(name),
+            title,
+            inputPreview: inputObj ? JSON.stringify(inputObj) : undefined,
+          })
+        }
+      }
+      return
+    }
+
+    if (type === 'user') {
+      const message = obj.message as { content?: unknown[] } | undefined
+      const blocks = Array.isArray(message?.content) ? message.content : []
+      for (const rawBlock of blocks) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue
+        const block = rawBlock as Record<string, unknown>
+        if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+          const callId = block.tool_use_id
+          const started = ctx.toolStartTimes.get(callId) ?? Date.now()
+          ctx.toolStartTimes.delete(callId)
+          const contentStr = typeof block.content === 'string'
+            ? block.content
+            : Array.isArray(block.content)
+              ? block.content.map(c => (typeof c === 'object' && c && 'text' in c ? String((c as { text: unknown }).text) : JSON.stringify(c))).join('\n')
+              : ''
+          ctx.input.emit({
+            type: 'tool.end',
+            callId,
+            ok: block.is_error !== true,
+            durationMs: Math.max(0, Date.now() - started),
+            outputPreview: contentStr,
+          })
+        }
+      }
+      return
+    }
+
+    if (type === 'file_diff' && typeof obj.path === 'string') {
+      ctx.input.emit({
+        type: 'file.diff',
+        path: obj.path,
+        additions: typeof obj.additions === 'number' ? obj.additions : 0,
+        deletions: typeof obj.deletions === 'number' ? obj.deletions : 0,
+        patch: typeof obj.patch === 'string' ? obj.patch : undefined,
+      })
+      return
+    }
+
+    if (type === 'result') {
+      const usage = obj.usage as { input_tokens?: number; output_tokens?: number } | undefined
+      const summary = typeof obj.result === 'string' ? obj.result : ''
+      const isErr = obj.is_error === true || obj.subtype === 'error_during_execution'
+      const costUsd = typeof obj.total_cost_usd === 'number'
+        ? obj.total_cost_usd
+        : typeof obj.cost_usd === 'number'
+          ? obj.cost_usd
+          : undefined
+      ctx.onResult(
+        summary,
+        {
+          inputTokens: usage?.input_tokens,
+          outputTokens: usage?.output_tokens,
+          costUsd,
+        },
+        typeof obj.session_id === 'string' ? obj.session_id : undefined,
+        isErr ? (typeof obj.error === 'string' ? obj.error : summary || 'Claude execution error') : undefined,
+        typeof obj.error_code === 'string' ? obj.error_code : undefined,
+      )
+    }
+  }
+}
+
+export async function whichBinary(cmd: string, signal?: AbortSignal): Promise<string | undefined> {
+  if (cmd.includes('/') || cmd.includes('\\')) {
+    return existsSync(cmd) ? cmd : undefined
+  }
+  const locator = process.platform === 'win32' ? 'where' : 'which'
+  try {
+    const { stdout } = await execFileAsync(locator, [cmd], { signal, encoding: 'utf8' })
+    const first = stdout.trim().split(/\r?\n/)[0]?.trim()
+    return first && first.length > 0 ? first : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function checkClaudeAuth(executablePath: string, signal: AbortSignal): Promise<boolean> {
+  if (process.env.ANTHROPIC_API_KEY) return true
+  try {
+    const { stdout } = await execFileAsync(executablePath, ['auth', 'status'], { signal, encoding: 'utf8' })
+    if (/logged in|authenticated|true/i.test(stdout) && !/not logged in|false/i.test(stdout)) {
+      return true
+    }
+  } catch {
+    // Older Claude CLI versions may not support `auth status`; fall back to directory check
+  }
+  return existsSync(join(homedir(), '.claude'))
+}

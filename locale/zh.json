@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "智能体委托",
+    "description": "在 DSH 中显式委派任务给本机已安装的 AI 智能体（WorkBuddy、Claude Code、Codex、Cursor、Antigravity、千问、豆包及自定义 ACP/CLI），支持实时步骤流、内联审批、Diff 预览与会话续接。"
+  }
+}
