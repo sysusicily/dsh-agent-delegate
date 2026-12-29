@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from 'react'
+import { getAgentModelSuggestions, normalizeConfiguredModel } from '../shared/models.js'
 import {
   getAgentBrandToken,
   type LocalAgentId,
@@ -14,6 +15,7 @@ export interface DelegateBarSubmitPayload {
   cwd: string
   permissionMode: PermissionMode
   resumeSession: boolean
+  model?: string
 }
 
 export interface DelegateBarProps {
@@ -29,6 +31,8 @@ export interface DelegateBarProps {
   resumeSession: boolean
   onChangeResumeSession: (resume: boolean) => void
   resumeSessionId?: string
+  model?: string
+  onChangeModel?: (model: string | undefined) => void
   onSubmit?: (payload: DelegateBarSubmitPayload) => void
   visibleLimit?: number
   t?: Translator
@@ -44,14 +48,15 @@ export function isForbiddenCwdUi(path: string): boolean {
 }
 
 /**
- * Detect an active `@query` trigger at the end of `text` ONLY when `@` is at
- * start-of-string or immediately preceded by whitespace (never mid-email like `a@b.com`).
+ * Detect an active `@query` or `$query` trigger at the end of `text` ONLY when `@`/`$` is at
+ * start-of-string or immediately preceded by whitespace (never mid-email like `a@b.com` or `$100`).
  */
 export function detectAtTrigger(text: string): { query: string; startIndex: number } | null {
-  const match = /(?:^|\s)@([\p{L}\p{N}_:-]*)$/iu.exec(text)
+  const match = /(?:^|\s)([@$])([\p{L}\p{N}_:-]*)$/iu.exec(text)
   if (!match) return null
-  const atIndex = text.lastIndexOf('@')
-  return { query: match[1].toLowerCase(), startIndex: atIndex }
+  if (match[1] === '$' && /^\d+$/.test(match[2])) return null
+  const idx = Math.max(text.lastIndexOf('@'), text.lastIndexOf('$'))
+  return { query: match[2].toLowerCase(), startIndex: idx }
 }
 
 export function DelegateBar(props: DelegateBarProps): ReactElement {
@@ -66,6 +71,8 @@ export function DelegateBar(props: DelegateBarProps): ReactElement {
   const [cwdError, setCwdError] = useState<string | null>(null)
   const [cwdMenuOpen, setCwdMenuOpen] = useState(false)
   const [customCwdInput, setCustomCwdInput] = useState(props.cwd)
+  const [customModelOpen, setCustomModelOpen] = useState(false)
+  const [customModelDraft, setCustomModelDraft] = useState('')
 
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const pickerInputRef = useRef<HTMLInputElement>(null)
@@ -197,6 +204,7 @@ export function DelegateBar(props: DelegateBarProps): ReactElement {
       cwd: props.cwd,
       permissionMode: props.permissionMode,
       resumeSession: props.resumeSession,
+      model: normalizeConfiguredModel(props.model),
     }
     setInputText('')
     setMentionChips([])
@@ -258,7 +266,21 @@ export function DelegateBar(props: DelegateBarProps): ReactElement {
   }
 
   const shortCwd = props.cwd.split('/').filter(Boolean).slice(-2).join('/') || props.cwd
-  const activeAgentObj = props.lockedAgent ? props.agents.find(a => a.id === props.lockedAgent) : undefined
+  const targetAgentId = mentionChips[0] ?? props.lockedAgent
+  const activeAgentObj = targetAgentId ? props.agents.find(a => a.id === targetAgentId) : undefined
+  const activeModelOptions = useMemo(() => {
+    if (!activeAgentObj) return []
+    const base = activeAgentObj.availableModels && activeAgentObj.availableModels.length > 0
+      ? activeAgentObj.availableModels
+      : getAgentModelSuggestions(activeAgentObj.id, [], activeAgentObj.defaultModel, activeAgentObj.configuredModel)
+    const cur = normalizeConfiguredModel(props.model)
+    if (cur && !base.includes(cur)) return [cur, ...base]
+    return base
+  }, [activeAgentObj, props.model])
+  const effectiveDefaultModelLabel =
+    normalizeConfiguredModel(activeAgentObj?.configuredModel)
+    ?? normalizeConfiguredModel(activeAgentObj?.defaultModel)
+    ?? t('modelFollowDefault')
 
   return (
     <div ref={barRef} data-testid="delegate-bar-root" style={{ position: 'relative', fontFamily: 'inherit' }}>
@@ -625,6 +647,68 @@ export function DelegateBar(props: DelegateBarProps): ReactElement {
                 <option value="auto">⚡ {t('permissionAuto')}</option>
               </select>
             </label>
+
+            {/* Per-turn / per-session model selector (shown when a local agent is locked or @mentioned) */}
+            {activeAgentObj && (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  {t('modelLabel')}:
+                  <select
+                    data-testid="model-select"
+                    value={normalizeConfiguredModel(props.model) ?? ''}
+                    onChange={e => {
+                      const val = e.target.value
+                      if (val === '__custom__') {
+                        setCustomModelOpen(true)
+                        setCustomModelDraft(normalizeConfiguredModel(props.model) ?? '')
+                        return
+                      }
+                      setCustomModelOpen(false)
+                      props.onChangeModel?.(normalizeConfiguredModel(val))
+                    }}
+                    style={{ border: '1px solid #dce5e0', borderRadius: 6, padding: '2px 6px', fontSize: 11.5, background: '#f8fbf9', maxWidth: 160 }}
+                  >
+                    <option value="">◇ 默认 ({effectiveDefaultModelLabel})</option>
+                    {activeModelOptions.map(m => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                    <option value="__custom__">{t('modelCustomOption')}</option>
+                  </select>
+                </label>
+                {customModelOpen && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <input
+                      type="text"
+                      data-testid="delegate-custom-model-input"
+                      value={customModelDraft}
+                      onChange={e => setCustomModelDraft(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          props.onChangeModel?.(normalizeConfiguredModel(customModelDraft))
+                          setCustomModelOpen(false)
+                        } else if (e.key === 'Escape') {
+                          setCustomModelOpen(false)
+                        }
+                      }}
+                      placeholder="model-id"
+                      style={{ width: 120, padding: '2px 6px', fontSize: 11.5, border: '1px solid #0f766e', borderRadius: 6 }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="delegate-custom-model-apply"
+                      onClick={() => {
+                        props.onChangeModel?.(normalizeConfiguredModel(customModelDraft))
+                        setCustomModelOpen(false)
+                      }}
+                      style={{ fontSize: 11, padding: '2px 7px', borderRadius: 6, border: 0, background: '#11654f', color: '#fff', cursor: 'pointer' }}
+                    >
+                      OK
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
 
             {/* Resume session toggle */}
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>

@@ -29,7 +29,7 @@
 
 手里同时装着 **Claude Code、Codex、Cursor、WorkBuddy、千问、豆包** 等多个本机 AI 工具，反复切终端、复制粘贴上下文非常打断思路。**智能体委托 (`dsh-agent-delegate`)** 帮你把它们收进同一个对话窗口：
 
-- ⚡ **单轮并发 `@mention` 委派**：一条消息里同时 `@claude @codex` 即可并行派发任务；未提及且未锁定时 `agent/pre-step` 零注入，绝不劫持 DSH 原生对话。
+- ⚡ **原生 `$` 唤起与单轮并发委派**：在 DeepSeek Harness 对话输入框输入 `$` 即可唤起已配置就绪的本地智能体面板（如 `$claude`、`$workbuddy`、`$gemini`、`$opencode`，支持一条消息选多个并行委派，亦兼容 `@mention`）；未提及且未锁定时 `agent/pre-step` 零注入，绝不劫持 DSH 原生对话。
 - 🔒 **零 API Key 托管与沙箱护栏**：直接复用本机已有登录态与额度，环境变量白名单清洗（剥离 `DSH_*`、`DEEPSEEK_*`、`*_INTERNAL_SECRET`）、敏感目录拦截，以及 `auto` 模式下仍强制升级审批的高危命令护栏。
 - 🧩 **三层零配置桥接**：内置通用 ACP 客户端（`@agentclientprotocol/sdk`），免 `PATH` 自动发现 WorkBuddy 桌面端内置 CLI，按需在隔离目录安装 ACP 桥接，离线自动降级为原生结构化 CLI 流。
 - 🎨 **实时步骤卡片与 Diff 抽屉**：统一归一化异构事件流（UAEP），实时展示思考/文件读写/Shell/检索/MCP 步骤、内联 **允许本次 / 本轮全许 / 拒绝并说明**、右侧 Unified Diff 与原始 `stdout` 日志，以及可选 Git Worktree 隔离合并。
@@ -118,8 +118,11 @@ dsh plugin --profile web add '@sysusicily/dsh-agent-delegate@link:'"$(pwd)"
 | **Cursor Agent** | `@cursor` | `cursor-agent` / `agent`（`-p --output-format stream-json --workspace`），工作区限定、`--force` 与会话续接 | `curl https://cursor.com/install -fsS \| bash` & `cursor-agent login` |
 | **Antigravity** | `@antigravity` `/ @agy` | `agy chat --json` 或 Local Conversations HTTP+SSE（`AGY_CONVERSATIONS_URL`），权限策略、Artifact 与会话续接 | 安装 Antigravity Desktop / `agy` CLI & `agy login` |
 | **千问 (Qwen Code)** | `@qwen` `/ @qianwen` `/ @qw` `/ @千问` `/ @通义千问` | 原生 `qwen --acp` + `qwen -p --output-format stream-json`，`--approval-mode`（`plan` / `default` / `auto-edit`）与 `--resume` | `npm i -g @qwen-code/qwen-code` & `qwen` |
-| **豆包 (Doubao CLI)** | `@doubao` `/ @db` `/ @豆包` | `doubao -p`（设置 `DOUBAO_PLATFORM=headless` 启用 `--platform headless`），NDJSON + 纯文本流双兼容与 `--resume` | `npm i -g @bytedance/doubao-cli --foreground-scripts` & `doubao login` |
-| **自定义 ACP / CLI** | `@<custom-id>` `/ @custom:<id>` | 零代码接入 Gemini CLI、OpenCode、Aider、Goose 等；支持 `acp` / `ndjson` / `plain-text`、参数模板（`{{prompt}}` / `{{cwd}}` / `{{model}}` / `{{permissionMode}}` / `{{sessionId}}`）与 JSON 字段映射 | 在管理页点「添加自定义 ACP/CLI」配置 |
+| **豆包 (Doubao CLI)** | `@doubao` `/ @db` `/ @豆包` | `doubao -p`（设置 `DOUBAO_PLATFORM=headless` 启用 `--platform headless`），NDJSON + 纯文本流双兼容与 `--resume` | 管理页一键「安装」（`npm i -g @bytedance/doubao-cli`）与 `doubao login` |
+| **Gemini CLI** | `@gemini` | 原生 `gemini --experimental-acp` 双向 ACP 协议 | 管理页一键「安装」（`npm i -g @google/gemini-cli`） |
+| **OpenCode** | `@opencode` | 原生 `opencode acp` 双向 ACP 协议 | 管理页一键「安装」（`npm i -g opencode-ai`） |
+| **Aider** | `@aider` | 非交互式 `aider --message` 实时文本流模式 | 管理页一键「安装」（自动检测 `uv`/`pipx`/`pip`） |
+| **自定义 ACP / CLI** | `@<custom-id>` `/ @custom:<id>` | 零代码接入 Goose 等任意 `acp` / `ndjson` / `plain-text` CLI，支持参数模板与 JSON 字段映射 | 管理页点「自定义智能体」配置 |
 
 ---
 
@@ -136,11 +139,11 @@ dsh plugin --profile web add '@sysusicily/dsh-agent-delegate@link:'"$(pwd)"
 ```text
 dsh-agent-delegate/
 ├── src/
-│   ├── shared/protocol.ts           # UAEP 事件流、RPC、权限、设置与摘要契约
+│   ├── shared/                      # UAEP 契约、内置 CLI 快捷预设 (presets.ts) 与多智能体对比综合引擎 (compare.ts)
 │   ├── host/                        # Cordis 入口、RPC、工具、显式路由、队列/审批/Worktree、探测、桥接、沙箱、Diff 与 adapters/
-│   └── shell/                       # DelegateBar、DelegationRunCard、DiffDrawer、LocalAgentsPage、事件归约与双语文案
+│   └── shell/                       # DelegateBar、DelegationRunCard、DiffDrawer、LocalAgentsPage、MultiAgentCompareView、事件归约与双语文案
 ├── tests/ & e2e/                    # Vitest 单元测试与 Playwright 端到端测试
-└── scripts/                         # build.mjs、check-boundary.mjs 与 publish-dsh-market.sh
+└── scripts/                         # build.mjs、dev-web.sh、check-boundary.mjs 与 publish-dsh-market.sh
 ```
 
 ```bash
@@ -151,6 +154,9 @@ pnpm run check:boundary   # Host / Shell 导入边界静态校验
 pnpm test                 # Vitest 单元测试
 pnpm run test:e2e         # Playwright 端到端测试
 pnpm pack                 # 打本地 .tgz 包
+
+# 一键调起本地 deepseek-harness 源码联调（首次复制 .env.example 为 .env 并填写 DSH_REPO_DIR）
+cp .env.example .env && pnpm run dev:web    # 或 pnpm run start:web（支持 --force-install / --no-start）
 
 # 卸载
 dsh plugin --profile <profile> remove @sysusicily/dsh-agent-delegate
@@ -169,8 +175,8 @@ pnpm run publish:dsh-market
 - [x] 内置 WorkBuddy、Claude Code、Codex、Cursor、Antigravity、千问与豆包 7 款适配器
 - [x] 零代码接入自定义 `acp` / `ndjson` / `plain-text` CLI
 - [x] 实时 UAEP 步骤卡片、三级权限内联审批、Diff 抽屉与 Git Worktree 隔离
-- [ ] 内置 Gemini CLI、OpenCode 与 Aider 快捷预设
-- [ ] 多智能体结果对比与自动综合视图
+- [x] 内置 Gemini CLI、OpenCode 与 Aider 快捷预设
+- [x] 多智能体结果对比与自动综合视图
 
 查看 [open issues](https://github.com/sysusicily/dsh-agent-delegate/issues) 了解完整需求列表与讨论。
 

@@ -8,7 +8,7 @@ export declare class SandboxViolationError extends Error {
  * and only the target agent's own variables while strictly stripping DSH secrets
  * and unrelated host credentials.
  */
-export declare function buildSanitizedEnv(agentId: LocalAgentId, sourceEnv?: NodeJS.ProcessEnv, extraAllowedKeys?: readonly string[]): Record<string, string>;
+export declare function buildSanitizedEnv(agentId: LocalAgentId, sourceEnv?: NodeJS.ProcessEnv, extraAllowedKeys?: readonly string[], extraAllowedPrefixes?: readonly string[]): Record<string, string>;
 /**
  * Validate `cwd` is an existing absolute directory outside forbidden system/sensitive roots.
  */

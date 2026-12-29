@@ -7,7 +7,8 @@ import type {
   RunMetrics,
   UaepToolKind,
 } from '../../shared/protocol.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { buildSanitizedEnv } from '../sandbox.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
 
 const execFileAsync = promisify(execFile)
@@ -27,15 +28,17 @@ export function buildAntigravityCliArgs(input: {
   resumeSessionId?: string
   model?: string
 }): string[] {
-  const policy = input.permissionMode === 'readonly' ? 'readonly' : input.permissionMode === 'auto' ? 'auto' : 'review'
-  const args = ['chat', '--json', '--cwd', input.cwd, '--permission', policy]
+  const mode = input.permissionMode === 'readonly' ? 'plan' : input.permissionMode === 'auto' ? 'auto' : 'accept-edits'
+  const args = ['-p', input.prompt, '--output-format', 'stream-json', '--mode', mode]
+  if (input.permissionMode === 'auto') {
+    args.push('--dangerously-skip-permissions')
+  }
   if (input.resumeSessionId) {
     args.push('--conversation', input.resumeSessionId)
   }
   if (input.model) {
     args.push('--model', input.model)
   }
-  args.push(input.prompt)
   return args
 }
 
@@ -106,7 +109,7 @@ export class AntigravityAdapter implements LocalAgentAdapter {
         }
       }
 
-      const authStatus = await checkAgyAuth(executablePath, signal)
+      const authStatus = await checkAgyAuth(executablePath, signal, buildSanitizedEnv(this.id, process.env))
       return {
         id: this.id,
         displayName: this.displayName,
@@ -116,6 +119,7 @@ export class AntigravityAdapter implements LocalAgentAdapter {
         defaultModel: 'gemini-3-pro',
         bridgeTier: 'native-fallback',
         capabilities: this.capabilities,
+        diagnostic: authStatus === 'needs-auth' ? 'Antigravity 未登录或凭证已过期，请执行 `agy login`' : undefined,
         installHint: 'Install Antigravity Desktop / agy CLI',
         loginHint: 'agy login',
         probedAt: new Date().toISOString(),
@@ -164,7 +168,7 @@ export class AntigravityAdapter implements LocalAgentAdapter {
       const preflight = new AbortController()
       const preTimer = setTimeout(() => preflight.abort(), 450)
       try {
-        const authState = await checkAgyAuth(executablePath, preflight.signal)
+        const authState = await checkAgyAuth(executablePath, preflight.signal, input.env)
         if (authState === 'needs-auth') {
           return {
             status: 'failed',
@@ -353,7 +357,7 @@ export class AntigravityAdapter implements LocalAgentAdapter {
     const child = spawn(executable, args, {
       cwd: input.cwd,
       env: input.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -364,18 +368,126 @@ export class AntigravityAdapter implements LocalAgentAdapter {
     const metrics: Partial<RunMetrics> = {}
     let errorMsg: string | undefined
     let errorCode: string | undefined
+    let startedEmitted = false
     const stderrChunks: string[] = []
     let lineChain = Promise.resolve()
+
+    const applyUsage = (usage: unknown) => {
+      if (!usage || typeof usage !== 'object') return
+      const u = usage as Record<string, unknown>
+      if (typeof u.input_tokens === 'number') metrics.inputTokens = u.input_tokens
+      if (typeof u.output_tokens === 'number') metrics.outputTokens = u.output_tokens
+    }
 
     const parser = new NdjsonLineParser(
       (obj, rawLine) => {
         input.onRawLine?.('stdout', rawLine)
         lineChain = lineChain.then(async () => {
+          // Real `agy --output-format stream-json` schema (`event: "init" | "step_update" | "result" | "error"`)
+          const evName = typeof obj.event === 'string' ? obj.event : ''
+          if (evName === 'init') {
+            if (typeof obj.conversation_id === 'string') conversationId = obj.conversation_id
+            const initObj = obj.init as Record<string, unknown> | undefined
+            if (typeof initObj?.model === 'string') model = initObj.model
+            if (!startedEmitted) {
+              startedEmitted = true
+              input.emit({ type: 'run.started', localSessionId: conversationId, model, bridgeTier: 'native-fallback' })
+            }
+            return
+          }
+          if (evName === 'step_update') {
+            const su = obj.step_update as Record<string, unknown> | undefined
+            if (!su) return
+            if (typeof su.conversation_id === 'string') conversationId = su.conversation_id
+            if (!startedEmitted) {
+              startedEmitted = true
+              input.emit({ type: 'run.started', localSessionId: conversationId, model, bridgeTier: 'native-fallback' })
+            }
+            applyUsage(su.usage)
+            const stepType = String(su.step_type ?? '')
+            const state = String(su.state ?? '')
+            if (stepType === 'agent_response') {
+              const delta = typeof su.text_delta === 'string' ? su.text_delta : typeof su.text === 'string' ? su.text : ''
+              if (delta) {
+                textParts.push(delta)
+                input.emit({ type: 'message.delta', text: delta })
+              }
+              return
+            }
+            if (stepType === 'thinking' || typeof su.thinking_delta === 'string') {
+              const thought = typeof su.thinking_delta === 'string' ? su.thinking_delta : typeof su.text_delta === 'string' ? su.text_delta : ''
+              if (thought) input.emit({ type: 'thinking', text: thought })
+              return
+            }
+            if (stepType && stepType !== 'user_input') {
+              const callId = typeof su.call_id === 'string'
+                ? su.call_id
+                : `agy_step_${typeof su.step_index === 'number' ? su.step_index : Date.now()}`
+              const title = typeof su.tool_name === 'string' ? su.tool_name : stepType
+              if (!toolStarts.has(callId)) {
+                toolStarts.set(callId, Date.now())
+                input.emit({
+                  type: 'tool.start',
+                  callId,
+                  kind: mapAgyToolKind(title),
+                  title,
+                })
+              }
+              if (state === 'DONE' || state === 'ERROR' || state === 'FAILED') {
+                const started = toolStarts.get(callId) ?? Date.now()
+                toolStarts.delete(callId)
+                const durationMs = typeof su.duration_seconds === 'number'
+                  ? Math.round(su.duration_seconds * 1000)
+                  : Math.max(0, Date.now() - started)
+                input.emit({
+                  type: 'tool.end',
+                  callId,
+                  ok: state === 'DONE',
+                  durationMs,
+                })
+              }
+            }
+            return
+          }
+          if (evName === 'result') {
+            const res = obj.result as Record<string, unknown> | undefined
+            if (res) {
+              if (typeof res.conversation_id === 'string') conversationId = res.conversation_id
+              applyUsage(res.usage)
+              if (typeof res.response === 'string' && res.response.length > 0 && textParts.length === 0) {
+                textParts.push(res.response)
+                input.emit({ type: 'message.delta', text: res.response })
+              }
+              if (typeof res.status === 'string' && res.status.toUpperCase() !== 'SUCCESS') {
+                errorMsg = typeof res.error === 'string'
+                  ? res.error
+                  : typeof res.message === 'string'
+                    ? res.message
+                    : `Antigravity finished with status ${res.status}`
+              }
+            }
+            return
+          }
+          if (evName === 'error') {
+            const errObj = obj.error as Record<string, unknown> | undefined
+            errorMsg = typeof errObj?.message === 'string'
+              ? errObj.message
+              : typeof obj.message === 'string'
+                ? obj.message
+                : 'Antigravity error'
+            if (typeof errObj?.code === 'string') errorCode = errObj.code
+            return
+          }
+
+          // Legacy / mock NDJSON schema (`type: "conversation.started" | "thinking" | "tool.start" | "result"`)
           const type = String(obj.type ?? '')
           if (type === 'conversation.started' || type === 'system') {
             if (typeof obj.conversationId === 'string') conversationId = obj.conversationId
             if (typeof obj.model === 'string') model = obj.model
-            input.emit({ type: 'run.started', localSessionId: conversationId, model, bridgeTier: 'native-fallback' })
+            if (!startedEmitted) {
+              startedEmitted = true
+              input.emit({ type: 'run.started', localSessionId: conversationId, model, bridgeTier: 'native-fallback' })
+            }
             return
           }
           if (type === 'thinking' && typeof obj.text === 'string') {
@@ -408,7 +520,7 @@ export class AntigravityAdapter implements LocalAgentAdapter {
             return
           }
           if (type === 'artifact' && typeof obj.path === 'string') {
-            textParts.push(`Artifact: ${obj.path}`)
+            textParts.push(`Artifact: ${obj.path}\n`)
             input.emit({ type: 'message.delta', text: `\nArtifact: ${obj.path}\n` })
             return
           }
@@ -424,7 +536,7 @@ export class AntigravityAdapter implements LocalAgentAdapter {
               detail: typeof obj.detail === 'string' ? obj.detail : '',
             })
             try {
-              child.stdin?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
+              ;(child.stdin as NodeJS.WritableStream | null)?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
             } catch {
               // Ignore closed stdin
             }
@@ -483,18 +595,18 @@ export class AntigravityAdapter implements LocalAgentAdapter {
     }
 
     if (input.signal.aborted) {
-      return { status: 'aborted', summary: textParts.join('\n').trim(), localSessionId: conversationId, model, metrics }
+      return { status: 'aborted', summary: textParts.join('').trim(), localSessionId: conversationId, model, metrics }
     }
 
     const stderrText = stderrChunks.join('').trim()
-    if (!errorCode && /AUTH_REQUIRED|not logged in|unauthorized|please login/i.test(`${stderrText} ${errorMsg ?? ''}`)) {
+    if (!errorCode && isAuthErrorText(`${stderrText}\n${errorMsg ?? ''}`)) {
       errorCode = 'AUTH_REQUIRED'
     }
 
     const ok = exitResult.code === 0 && !errorMsg
     return {
       status: ok ? 'completed' : 'failed',
-      summary: textParts.join('\n').trim(),
+      summary: textParts.join('').trim(),
       error: ok ? undefined : (errorMsg || stderrText || `Antigravity CLI exited with code ${exitResult.code ?? exitResult.signal}`),
       errorCode: ok ? undefined : errorCode,
       localSessionId: conversationId,
@@ -504,19 +616,57 @@ export class AntigravityAdapter implements LocalAgentAdapter {
   }
 }
 
-async function checkAgyAuth(executablePath: string, signal: AbortSignal): Promise<'ready' | 'needs-auth' | 'unavailable'> {
+async function checkAgyAuth(
+  executablePath: string,
+  signal: AbortSignal,
+  env?: Record<string, string>,
+): Promise<'ready' | 'needs-auth' | 'unavailable'> {
+  // Bound `agy usage` to 1800ms so remote quota fetches (~5-7s when already authenticated)
+  // never trigger the outer 5000ms probe timeout, while unauthenticated CLIs fail fast.
+  const subController = new AbortController()
+  const onParentAbort = () => subController.abort()
+  if (signal.aborted) subController.abort()
+  else signal.addEventListener('abort', onParentAbort, { once: true })
+  const subTimer = setTimeout(() => subController.abort(), 1800)
+  subTimer.unref?.()
+
+  const execOpts = { signal: subController.signal, encoding: 'utf8' as const, env }
   try {
-    const { stdout } = await execFileAsync(executablePath, ['auth', 'status'], { signal, encoding: 'utf8' })
-    if (/AUTH_REQUIRED|not logged in|unauthenticated|false/i.test(stdout)) {
+    const { stdout, stderr } = await execFileAsync(executablePath, ['usage'], execOpts)
+    const combined = `${stdout}\n${stderr}`
+    if (isAuthErrorText(combined)) {
       return 'needs-auth'
     }
     return 'ready'
   } catch (err) {
     const out = err && typeof err === 'object' && 'stdout' in err ? String((err as { stdout?: unknown }).stdout ?? '') : ''
     const stderr = err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : ''
-    if (/AUTH_REQUIRED|not logged in|unauthenticated/i.test(`${out} ${stderr}`)) {
+    const combined = `${out}\n${stderr}`
+    if (isAuthErrorText(combined)) {
       return 'needs-auth'
     }
+    // Fall back to `auth status` only for older CLI builds that don't have `usage`
+    if (/unexpected argument|unknown command|unrecognized/i.test(combined)) {
+      try {
+        const { stdout } = await execFileAsync(executablePath, ['auth', 'status'], { signal, encoding: 'utf8', env })
+        if (isAuthErrorText(stdout) || /\bfalse\b/i.test(stdout)) {
+          return 'needs-auth'
+        }
+        return 'ready'
+      } catch (authErr) {
+        const aOut = authErr && typeof authErr === 'object' && 'stdout' in authErr ? String((authErr as { stdout?: unknown }).stdout ?? '') : ''
+        const aStderr = authErr && typeof authErr === 'object' && 'stderr' in authErr ? String((authErr as { stderr?: unknown }).stderr ?? '') : ''
+        if (isAuthErrorText(`${aOut}\n${aStderr}`)) {
+          return 'needs-auth'
+        }
+        return 'ready'
+      }
+    }
+    // If `agy usage` hit our 1800ms sub-timeout while fetching remote quota (which only happens
+    // after local auth succeeds), treat as ready; clicking 「测试」 runs full end-to-end verification.
     return 'ready'
+  } finally {
+    clearTimeout(subTimer)
+    signal.removeEventListener('abort', onParentAbort)
   }
 }

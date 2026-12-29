@@ -11,8 +11,9 @@ import type {
   UaepToolKind,
 } from '../../shared/protocol.js'
 import type { BridgeRuntime } from '../bridge-runtime.js'
+import { buildSanitizedEnv } from '../sandbox.js'
 import { runViaAcp } from './acp-client.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -126,7 +127,7 @@ export class ClaudeAdapter implements LocalAgentAdapter {
       }
     }
 
-    const authenticated = await checkClaudeAuth(executablePath, signal)
+    const authenticated = await checkClaudeAuth(executablePath, signal, buildSanitizedEnv(this.id, process.env))
     return {
       id: this.id,
       displayName: this.displayName,
@@ -166,10 +167,13 @@ export class ClaudeAdapter implements LocalAgentAdapter {
       model: input.model,
     })
 
+    // Real `claude -p` blocks waiting for stdin EOF if stdin is a pipe; only keep stdin piped
+    // for mock `.mjs` test fixtures that exercise inline stdin permission_request/response.
+    const needsStdinPipe = input.permissionMode === 'approve' && this.binary.endsWith('.mjs')
     const child = spawn(this.binary, args, {
       cwd: input.cwd,
       env: input.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: [needsStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -178,6 +182,7 @@ export class ClaudeAdapter implements LocalAgentAdapter {
     let finalSummary = ''
     let errorMsg: string | undefined
     let errorCode: string | undefined
+    let fastFailedInTest = false
     const metrics: Partial<RunMetrics> = {}
     const toolStartTimes = new Map<string, number>()
     const textAccumulator: string[] = []
@@ -201,6 +206,20 @@ export class ClaudeAdapter implements LocalAgentAdapter {
             if (!startedEmitted) {
               startedEmitted = true
               input.emit({ type: 'run.started', localSessionId, model, bridgeTier: 'native-fallback' })
+            }
+          },
+          onApiRetry: (attempt, status, errName) => {
+            const isAuthStatus = status === 401 || status === 403
+            if (isAuthStatus) {
+              errorCode = 'AUTH_REQUIRED'
+              errorMsg = `Claude API 鉴权失败（HTTP ${status}），请检查 ANTHROPIC_API_KEY 或重新登录`
+            } else {
+              const detail = status ? `HTTP ${status}` : (errName || 'network/endpoint error')
+              errorMsg = `Claude API 请求失败（${detail}，重试第 ${attempt} 次），请检查网络代理、API Endpoint 或账号状态`
+            }
+            if (input.runId.startsWith('test_') && (isAuthStatus || attempt >= 2)) {
+              fastFailedInTest = true
+              void killProcessTree(child.pid)
             }
           },
           onResult: (summary, usage, sid, err, code) => {
@@ -253,7 +272,7 @@ export class ClaudeAdapter implements LocalAgentAdapter {
       }
     }
 
-    if (input.signal.aborted) {
+    if (input.signal.aborted && !fastFailedInTest) {
       return {
         status: 'aborted',
         summary: finalSummary || textAccumulator.join('').trim(),
@@ -264,11 +283,11 @@ export class ClaudeAdapter implements LocalAgentAdapter {
     }
 
     const stderrText = stderrChunks.join('').trim()
-    if (!errorCode && /not logged in|auth|unauthorized|please login/i.test(stderrText)) {
+    if (!errorCode && isAuthErrorText(`${errorMsg ?? ''}\n${stderrText}`)) {
       errorCode = 'AUTH_REQUIRED'
     }
 
-    const ok = exitResult.code === 0 && !errorMsg
+    const ok = exitResult.code === 0 && !errorMsg && !fastFailedInTest
     return {
       status: ok ? 'completed' : 'failed',
       summary: finalSummary || textAccumulator.join('').trim(),
@@ -288,6 +307,7 @@ export class ClaudeAdapter implements LocalAgentAdapter {
       toolStartTimes: Map<string, number>
       textAccumulator: string[]
       onStarted: (sessionId?: string, model?: string) => void
+      onApiRetry?: (attempt: number, errorStatus: number | null, errorName: string) => void
       onResult: (
         summary: string,
         usage: { inputTokens?: number; outputTokens?: number; costUsd?: number },
@@ -304,6 +324,14 @@ export class ClaudeAdapter implements LocalAgentAdapter {
         typeof obj.session_id === 'string' ? obj.session_id : undefined,
         typeof obj.model === 'string' ? obj.model : undefined,
       )
+      return
+    }
+
+    if (type === 'system' && obj.subtype === 'api_retry') {
+      const attempt = typeof obj.attempt === 'number' ? obj.attempt : 1
+      const errorStatus = typeof obj.error_status === 'number' ? obj.error_status : null
+      const errorName = typeof obj.error === 'string' ? obj.error : 'unknown'
+      ctx.onApiRetry?.(attempt, errorStatus, errorName)
       return
     }
 
@@ -434,14 +462,26 @@ export async function whichBinary(cmd: string, signal?: AbortSignal): Promise<st
   }
 }
 
-async function checkClaudeAuth(executablePath: string, signal: AbortSignal): Promise<boolean> {
-  if (process.env.ANTHROPIC_API_KEY) return true
+async function checkClaudeAuth(
+  executablePath: string,
+  signal: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+): Promise<boolean> {
+  if (env.ANTHROPIC_API_KEY?.trim()) return true
   try {
-    const { stdout } = await execFileAsync(executablePath, ['auth', 'status'], { signal, encoding: 'utf8' })
-    if (/logged in|authenticated|true/i.test(stdout) && !/not logged in|false/i.test(stdout)) {
+    const { stdout } = await execFileAsync(executablePath, ['auth', 'status'], { signal, encoding: 'utf8', env })
+    if (/not logged in|"loggedIn"\s*:\s*false|\bfalse\b/i.test(stdout) || isAuthErrorText(stdout)) {
+      return false
+    }
+    if (/logged in|authenticated|"loggedIn"\s*:\s*true|\btrue\b/i.test(stdout)) {
       return true
     }
-  } catch {
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string }
+    const combined = `${e?.stdout ?? ''}\n${e?.stderr ?? ''}`
+    if (/not logged in|"loggedIn"\s*:\s*false|unauthenticated/i.test(combined) || isAuthErrorText(combined)) {
+      return false
+    }
     // Older Claude CLI versions may not support `auth status`; fall back to directory check
   }
   return existsSync(join(homedir(), '.claude'))

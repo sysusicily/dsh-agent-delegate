@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, normalize, resolve } from 'node:path'
+import { getCustomAgentPreset } from '../shared/presets.js'
 import type { LocalAgentId } from '../shared/protocol.js'
 
 export class SandboxViolationError extends Error {
@@ -57,6 +58,9 @@ const AGENT_EXTRA_ENV_PREFIXES: Record<string, readonly string[]> = {
   antigravity: ['ANTIGRAVITY_', 'AGY_', 'GEMINI_', 'GOOGLE_'],
   qwen: ['QWEN_', 'DASHSCOPE_'],
   doubao: ['DOUBAO_', 'ARK_', 'VOLC_'],
+  gemini: ['GEMINI_', 'GOOGLE_'],
+  opencode: ['OPENCODE_', 'OPENAI_', 'ANTHROPIC_', 'GEMINI_'],
+  aider: ['AIDER_', 'OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'OPENROUTER_'],
   custom: [],
 }
 
@@ -85,9 +89,17 @@ export function buildSanitizedEnv(
   agentId: LocalAgentId,
   sourceEnv: NodeJS.ProcessEnv = process.env,
   extraAllowedKeys: readonly string[] = [],
+  extraAllowedPrefixes: readonly string[] = [],
 ): Record<string, string> {
   const baseKey = agentId.startsWith('custom') ? 'custom' : agentId
-  const prefixes = AGENT_EXTRA_ENV_PREFIXES[baseKey] ?? []
+  const presetPrefixes = agentId.startsWith('custom:')
+    ? (getCustomAgentPreset(agentId)?.envPrefixes ?? [])
+    : []
+  const prefixes = [
+    ...(AGENT_EXTRA_ENV_PREFIXES[baseKey] ?? []),
+    ...presetPrefixes,
+    ...extraAllowedPrefixes,
+  ]
   const extraSet = new Set(extraAllowedKeys)
   const sanitized: Record<string, string> = {}
 

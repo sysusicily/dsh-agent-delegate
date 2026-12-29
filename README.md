@@ -29,7 +29,7 @@
 
 If you pay for multiple local AI coding tools (**Claude Code, Codex, Cursor, WorkBuddy, Qwen, Doubao**), switching terminals and copy-pasting context kills momentum. **Agent Delegate (`dsh-agent-delegate`)** solves this by:
 
-- ⚡ **Parallel Multi-Agent `@mentions`**: Type `@claude @codex` in one DeepSeek Harness turn to fan out tasks in parallel; unspecified turns inject zero bytes into `agent/pre-step` and never hijack native DSH chat.
+- ⚡ **Native `$` Agent Picker & Parallel Delegation**: Type `$` directly in the DeepSeek Harness composer to summon configured local agents (e.g. `$claude`, `$workbuddy`, `$gemini`, `$opencode`, or `$claude $codex` in parallel; `@mention` also supported). Unspecified turns inject zero bytes into `agent/pre-step` and never hijack native DSH chat.
 - 🔒 **Zero Credential Storage & Sandbox Guards**: Reuses each CLI's existing local login with allowlisted env scrubbing (stripping `DSH_*`, `DEEPSEEK_*`, `*_INTERNAL_SECRET`), CWD root guards, and mandatory destructive-command approval even in `auto` mode.
 - 🧩 **Zero-Config 3-Tier Bridging**: Ships a built-in ACP client (`@agentclientprotocol/sdk`), auto-discovers WorkBuddy Desktop's bundled CLI with zero `PATH` setup, installs optional ACP bridges into an isolated profile directory, and falls back offline to native structured CLI streams.
 - 🎨 **Structured Step Cards & Diff Drawer**: Normalizes heterogeneous CLI/ACP outputs into live step cards (thinking, file reads/writes, shell, search, MCP), inline **Allow Once / Allow All / Deny with Reason** prompts, slide-out unified diffs, raw `stdout` logs, and optional Git Worktree write isolation.
@@ -118,8 +118,11 @@ dsh plugin --profile web add '@sysusicily/dsh-agent-delegate@link:'"$(pwd)"
 | **Cursor Agent** | `@cursor` | `cursor-agent` / `agent` (`-p --output-format stream-json --workspace`), workspace scoping, `--force`, session resume | `curl https://cursor.com/install -fsS \| bash` & `cursor-agent login` |
 | **Antigravity** | `@antigravity` `/ @agy` | `agy chat --json` or Local Conversations HTTP+SSE (`AGY_CONVERSATIONS_URL`), permission policy, artifacts & conversation resume | Install Antigravity Desktop / `agy` CLI & `agy login` |
 | **Qwen Code (千问)** | `@qwen` `/ @qianwen` `/ @qw` `/ @千问` `/ @通义千问` | Native `qwen --acp` + `qwen -p --output-format stream-json`, `--approval-mode` (`plan` / `default` / `auto-edit`) & `--resume` | `npm i -g @qwen-code/qwen-code` & `qwen` |
-| **Doubao CLI (豆包)** | `@doubao` `/ @db` `/ @豆包` | `doubao -p` (`--platform headless` when `DOUBAO_PLATFORM=headless`), dual NDJSON + plain-text streaming & `--resume` | `npm i -g @bytedance/doubao-cli --foreground-scripts` & `doubao login` |
-| **Custom ACP / CLI** | `@<custom-id>` `/ @custom:<id>` | Zero-code setup for Gemini CLI, OpenCode, Aider, Goose, etc.; supports `acp` / `ndjson` / `plain-text`, arg templates (`{{prompt}}`, `{{cwd}}`, `{{model}}`, `{{permissionMode}}`, `{{sessionId}}`), and JSON mapping | Click **Add Custom ACP/CLI** in the management page |
+| **Doubao CLI (豆包)** | `@doubao` `/ @db` `/ @豆包` | `doubao -p` (`--platform headless` when `DOUBAO_PLATFORM=headless`), dual NDJSON + plain-text streaming & `--resume` | One-click **Install** (`npm i -g @bytedance/doubao-cli`) & `doubao login` |
+| **Gemini CLI** | `@gemini` | Native `gemini --experimental-acp` bidirectional ACP protocol | One-click **Install** (`npm i -g @google/gemini-cli`) |
+| **OpenCode** | `@opencode` | Native `opencode acp` bidirectional ACP protocol | One-click **Install** (`npm i -g opencode-ai`) |
+| **Aider** | `@aider` | Non-interactive `aider --message` streaming mode | One-click **Install** (`uv`/`pipx`/`pip`) |
+| **Custom ACP / CLI** | `@<custom-id>` `/ @custom:<id>` | Zero-code setup for Goose or any custom `acp` / `ndjson` / `plain-text` CLI with arg templates & JSON mapping | Click **Custom Agent** in the management page |
 
 ---
 
@@ -136,11 +139,11 @@ dsh plugin --profile web add '@sysusicily/dsh-agent-delegate@link:'"$(pwd)"
 ```text
 dsh-agent-delegate/
 ├── src/
-│   ├── shared/protocol.ts           # UAEP events, RPC, permissions, settings & summary contracts
+│   ├── shared/                      # UAEP protocol, built-in CLI presets (presets.ts) & consensus engine (compare.ts)
 │   ├── host/                        # Cordis entry, RPC, tool, explicit router, manager, probe, bridge-runtime, sandbox, diff-capture & adapters/
-│   └── shell/                       # DelegateBar, DelegationRunCard, DiffDrawer, LocalAgentsPage, mirror & zh/en locales
+│   └── shell/                       # DelegateBar, DelegationRunCard, DiffDrawer, LocalAgentsPage, MultiAgentCompareView, mirror & zh/en locales
 ├── tests/ & e2e/                    # Vitest unit/adapter/UI tests & Playwright E2E flows
-└── scripts/                         # build.mjs, check-boundary.mjs & publish-dsh-market.sh
+└── scripts/                         # build.mjs, dev-web.sh, check-boundary.mjs & publish-dsh-market.sh
 ```
 
 ```bash
@@ -151,6 +154,9 @@ pnpm run check:boundary   # Static Host / Shell import isolation check
 pnpm test                 # Vitest suite
 pnpm run test:e2e         # Playwright E2E suite
 pnpm pack                 # Build local .tgz tarball
+
+# One-command dev loop against local deepseek-harness source (copy .env.example to .env and set DSH_REPO_DIR first)
+cp .env.example .env && pnpm run dev:web    # or pnpm run start:web (supports --force-install / --no-start)
 
 # Uninstall
 dsh plugin --profile <profile> remove @sysusicily/dsh-agent-delegate
@@ -169,8 +175,8 @@ pnpm run publish:dsh-market
 - [x] Built-in adapters for WorkBuddy, Claude Code, Codex, Cursor, Antigravity, Qwen Code & Doubao CLI
 - [x] Zero-code custom `acp` / `ndjson` / `plain-text` CLI registration
 - [x] Live UAEP step cards, inline 3-tier approvals, Diff Drawer & Git Worktree isolation
-- [ ] Built-in presets for Gemini CLI, OpenCode & Aider
-- [ ] Multi-agent compare & consensus synthesis view
+- [x] Built-in presets for Gemini CLI, OpenCode & Aider
+- [x] Multi-agent compare & consensus synthesis view
 
 See the [open issues](https://github.com/sysusicily/dsh-agent-delegate/issues) for a full list of proposed features and known issues.
 

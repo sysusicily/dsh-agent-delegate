@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { Readable, Writable } from 'node:stream'
 import { client as createAcpClient, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import type { ApprovalAction, BridgeTier, UaepToolKind } from '../../shared/protocol.js'
-import { killProcessTree, type AdapterRunInput, type AdapterRunOutcome } from './base.js'
+import { isAuthErrorText, killProcessTree, type AdapterRunInput, type AdapterRunOutcome } from './base.js'
 
 export interface AcpSpawnConfig {
   command: string
@@ -220,10 +220,12 @@ export async function runViaAcp(
       return { status: 'aborted', summary: textParts.join('').trim(), error: 'Aborted' }
     }
     const msg = err instanceof Error ? err.message : String(err)
+    const fullError = stderrBuf.trim() ? `${msg}\n${stderrBuf.slice(0, 600)}` : msg
     return {
       status: 'failed',
       summary: textParts.join('').trim(),
-      error: stderrBuf.trim() ? `${msg}\n${stderrBuf.slice(0, 600)}` : msg,
+      error: fullError,
+      errorCode: isAuthErrorText(fullError) ? 'AUTH_REQUIRED' : undefined,
       localSessionId: activeSessionId,
     }
   } finally {

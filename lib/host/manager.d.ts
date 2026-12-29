@@ -1,3 +1,4 @@
+import { type MultiAgentComparisonReport } from '../shared/compare.js';
 import { type ApprovalDecision, type DelegateToolArgs, type DelegationRunResult, type DelegationRunSnapshot, type LocalAgentId, type LocalAgentSettings, type PollEventsResult } from '../shared/protocol.js';
 import type { LocalAgentAdapter } from './adapters/base.js';
 export interface LocalAgentManagerOptions {
@@ -5,15 +6,19 @@ export interface LocalAgentManagerOptions {
     adapters: Map<LocalAgentId, LocalAgentAdapter>;
     settings?: Partial<LocalAgentSettings>;
     approvalTimeoutMs?: number;
+    /** Optional lifecycle hook invoked whenever a delegation run reaches a terminal state. */
+    onRunFinished?: (result: DelegationRunResult) => void;
 }
 export declare class LocalAgentManager {
     private readonly profileDir;
     private readonly adapters;
     private settings;
     private readonly approvalTimeoutMs;
+    private readonly onRunFinished?;
     private readonly semaphore;
     private readonly workspaceWriteLocks;
     private readonly runs;
+    private readonly historicalRuns;
     /** Maps `${dshSessionId}::${agentId}` -> localSessionId for resume continuity. */
     private readonly sessionResumeMap;
     constructor(options: LocalAgentManagerOptions);
@@ -21,11 +26,13 @@ export declare class LocalAgentManager {
     saveSettings(patch: Partial<LocalAgentSettings>): LocalAgentSettings;
     private loadSettings;
     registerAdapter(adapter: LocalAgentAdapter): void;
+    unregisterAdapter(agentId: LocalAgentId): boolean;
     getAdapter(agentId: LocalAgentId): LocalAgentAdapter | undefined;
     listAdapters(): LocalAgentAdapter[];
     getResumeSessionId(dshSessionId: string, agentId: LocalAgentId): string | undefined;
     listRuns(sessionId?: string): DelegationRunSnapshot[];
     getRun(runId: string): DelegationRunSnapshot | undefined;
+    compareRuns(runIds?: readonly string[], sessionId?: string): MultiAgentComparisonReport;
     readRunRawLog(runId: string): string;
     pollEvents(runId: string, afterSeq?: number): PollEventsResult;
     resolveApproval(runId: string, approvalId: string, decision: ApprovalDecision): {
@@ -64,6 +71,9 @@ export declare class LocalAgentManager {
     private emitEvent;
     private applyEventToSnapshot;
     private finalizeRun;
+    private loadHistoricalRuns;
+    private recordHistoricalRun;
+    private persistHistoricalRuns;
     private writeLogLine;
     private cloneSnapshot;
 }

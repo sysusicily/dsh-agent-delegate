@@ -1,8 +1,7 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
 import type {
   AgentCapabilities,
   LocalAgentProbeStatus,
@@ -10,10 +9,9 @@ import type {
   RunMetrics,
   UaepToolKind,
 } from '../../shared/protocol.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { buildSanitizedEnv } from '../sandbox.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
-
-const execFileAsync = promisify(execFile)
 
 export interface DoubaoAdapterOptions {
   binary?: string
@@ -99,8 +97,14 @@ export class DoubaoAdapter implements LocalAgentAdapter {
 
     let version: string | undefined
     try {
-      const { stdout } = await execFileAsync(executablePath, ['--version'], { signal, encoding: 'utf8' })
-      version = stdout.trim().split(/\s+/).pop() || stdout.trim()
+      const res = await runDoubaoProbeCmd(executablePath, ['--version'], signal, 3000)
+      if (res.timedOut) {
+        throw new Error('Probe timed out (> 5000ms)')
+      }
+      if (res.code !== 0 && !res.stdout.trim()) {
+        throw new Error(res.stderr.trim() || `Doubao CLI exited with code ${res.code ?? 'unknown'}`)
+      }
+      version = res.stdout.trim().split(/\s+/).pop() || res.stdout.trim()
     } catch (err) {
       return {
         id: this.id,
@@ -115,7 +119,8 @@ export class DoubaoAdapter implements LocalAgentAdapter {
       }
     }
 
-    const authenticated = await checkDoubaoAuth(executablePath, signal)
+    const sanitizedEnv = buildSanitizedEnv(this.id, process.env)
+    const authenticated = await checkDoubaoAuth(executablePath, signal, sanitizedEnv)
     return {
       id: this.id,
       displayName: this.displayName,
@@ -154,7 +159,7 @@ export class DoubaoAdapter implements LocalAgentAdapter {
     const child = spawn(bin, args, {
       cwd: input.cwd,
       env: input.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -197,7 +202,7 @@ export class DoubaoAdapter implements LocalAgentAdapter {
               detail: typeof obj.detail === 'string' ? obj.detail : '',
             })
             try {
-              child.stdin?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
+              ;(child.stdin as NodeJS.WritableStream | null)?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
             } catch {
               // Ignore closed stdin
             }
@@ -317,16 +322,80 @@ export class DoubaoAdapter implements LocalAgentAdapter {
   }
 }
 
-async function checkDoubaoAuth(executablePath: string, signal: AbortSignal): Promise<boolean> {
-  if (process.env.DOUBAO_API_KEY || process.env.ARK_API_KEY) return true
-  try {
-    const { stdout } = await execFileAsync(executablePath, ['status'], { signal, encoding: 'utf8' })
-    if (/logged in|authenticated|已登录/i.test(stdout) && !/not logged in|未登录/i.test(stdout)) {
-      return true
+async function runDoubaoProbeCmd(
+  executablePath: string,
+  args: string[],
+  signal: AbortSignal,
+  timeoutMs: number,
+  env?: Record<string, string>,
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let timedOut = false
+
+    // Close stdin (`ignore`) and disable update prompts so `doubao` can never block waiting for interactive input.
+    const child = spawn(executablePath, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...(env ?? process.env), CI: '1', NO_UPDATE_NOTIFIER: '1' },
+      windowsHide: true,
+    })
+
+    const finish = (code: number | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      resolve({ code, stdout, stderr, timedOut })
     }
-  } catch {
-    // Fall back to local state directory check (never reading credentials)
+
+    const onAbort = () => {
+      timedOut = true
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      finish(null)
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      finish(null)
+    }, timeoutMs)
+
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
+    child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
+    child.on('error', (err) => {
+      stderr += err.message
+      finish(null)
+    })
+    child.on('close', (code) => finish(code))
+  })
+}
+
+async function checkDoubaoAuth(
+  executablePath: string,
+  signal: AbortSignal,
+  env: Record<string, string> = buildSanitizedEnv('doubao', process.env),
+): Promise<boolean> {
+  if (env.DOUBAO_API_KEY?.trim() || env.ARK_API_KEY?.trim()) return true
+  const res = await runDoubaoProbeCmd(executablePath, ['auth', 'status'], signal, 2500, env)
+  const combined = `${res.stdout}\n${res.stderr}`
+  if (/login_required|not logged in|未登录|请运行.*login/i.test(combined) || isAuthErrorText(combined)) {
+    return false
   }
-  const home = homedir()
-  return existsSync(join(home, '.doubao'))
+  if (res.code === 0) {
+    return true
+  }
+  // Legacy builds that lack `auth status` fall back to ~/.doubao existence check (never reading credentials)
+  if (/invalid_arguments|unknown command|无法识别参数/i.test(combined)) {
+    const home = homedir()
+    return existsSync(join(home, '.doubao'))
+  }
+  return false
 }

@@ -18,6 +18,15 @@ export interface HostToolDefinition {
     };
     execute(args: unknown, exec: unknown): Promise<unknown>;
 }
+/**
+ * Recursively normalize a value into strictly lossless JSON compatible with DSH's
+ * `snapshotSessionFormatJson` / `snapshotJsonValue` validator:
+ * - Strips all object keys whose value is `undefined` (or function/symbol)
+ * - Normalizes `-0` and non-finite numbers (`NaN`, `±Infinity`) to `0`
+ * - Replaces `undefined` array elements with `null`
+ * - Returns fresh plain objects and arrays (no class prototypes)
+ */
+export declare function toLosslessJson<T>(value: T): T;
 export declare function createLocalAgentToolDefinition(manager: LocalAgentManager): HostToolDefinition;
 export declare function registerLocalAgentTool(ctx: object, definition: HostToolDefinition): (() => void) | undefined;
 //# sourceMappingURL=tool.d.ts.map

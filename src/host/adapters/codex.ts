@@ -10,8 +10,9 @@ import type {
   RunMetrics,
 } from '../../shared/protocol.js'
 import type { BridgeRuntime } from '../bridge-runtime.js'
+import { buildSanitizedEnv } from '../sandbox.js'
 import { runViaAcp } from './acp-client.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
 
 const execFileAsync = promisify(execFile)
@@ -114,7 +115,7 @@ export class CodexAdapter implements LocalAgentAdapter {
       }
     }
 
-    const authenticated = await checkCodexAuth(executablePath, signal)
+    const authenticated = await checkCodexAuth(executablePath, signal, buildSanitizedEnv(this.id, process.env))
     return {
       id: this.id,
       displayName: this.displayName,
@@ -616,7 +617,7 @@ export class CodexAdapter implements LocalAgentAdapter {
     }
 
     const stderrText = stderrChunks.join('').trim()
-    if (!errorCode && /not logged in|unauthorized|login required|api key/i.test(stderrText)) {
+    if (!errorCode && isAuthErrorText(`${errorMsg ?? ''}\n${stderrText}`)) {
       errorCode = 'AUTH_REQUIRED'
     }
 
@@ -633,14 +634,26 @@ export class CodexAdapter implements LocalAgentAdapter {
   }
 }
 
-async function checkCodexAuth(executablePath: string, signal: AbortSignal): Promise<boolean> {
-  if (process.env.OPENAI_API_KEY) return true
+async function checkCodexAuth(
+  executablePath: string,
+  signal: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+): Promise<boolean> {
+  if (env.OPENAI_API_KEY?.trim()) return true
   try {
-    const { stdout } = await execFileAsync(executablePath, ['login', 'status'], { signal, encoding: 'utf8' })
-    if (/logged in|authenticated/i.test(stdout) && !/not logged in/i.test(stdout)) {
+    const { stdout } = await execFileAsync(executablePath, ['login', 'status'], { signal, encoding: 'utf8', env })
+    if (/not logged in|unauthenticated/i.test(stdout) || isAuthErrorText(stdout)) {
+      return false
+    }
+    if (/logged in|authenticated/i.test(stdout)) {
       return true
     }
-  } catch {
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string }
+    const combined = `${e?.stdout ?? ''}\n${e?.stderr ?? ''}`
+    if (/not logged in|unauthenticated/i.test(combined) || isAuthErrorText(combined)) {
+      return false
+    }
     // Fallback check for auth file presence (never reading contents)
   }
   return existsSync(join(homedir(), '.codex', 'auth.json'))

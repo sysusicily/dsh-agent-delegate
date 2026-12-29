@@ -10,14 +10,15 @@ import {
 } from '../src/shared/protocol.js'
 import { DelegateBar } from '../src/shell/DelegateBar.js'
 import { DelegationRunCard } from '../src/shell/DelegationRunCard.js'
-import { DiffDrawer } from '../src/shell/DiffDrawer.js'
+import { DiffDrawer, formatJsonlRecords, parseReadableLogEntries } from '../src/shell/DiffDrawer.js'
 import { createTranslator } from '../src/shell/i18n.js'
-import { LocalAgentsPage } from '../src/shell/LocalAgentsPage.js'
+import { LocalAgentsPage, clearLocalAgentsViewCache } from '../src/shell/LocalAgentsPage.js'
 import { applyUaepEvents, toDelegationMirrorRow, useDelegationRun, type DelegationMirrorRow } from '../src/shell/mirror.js'
 import type { AgentDelegateApi } from '../src/shell/remote.js'
 
 afterEach(() => {
   cleanup()
+  clearLocalAgentsViewCache()
 })
 
 function makeAgents(count: number): LocalAgentProbeStatus[] {
@@ -258,6 +259,26 @@ describe('DiffDrawer & LocalAgentsPage', () => {
     await waitFor(() => {
       expect(screen.getByTestId('raw-log-pre').textContent).toContain('raw-log-content')
     })
+
+    // Readable log parser coalesces streaming deltas, pairs tools, and filters protocol JSON noise
+    const formatted = parseReadableLogEntries([
+      JSON.stringify({ stream: 'stdout', ts: '2026-12-29T05:43:41.307Z', line: '{"event":"step_update","step_update":{"state":"ACTIVE"}}' }),
+      JSON.stringify({ event: { type: 'run.started', model: 'gemini-3-pro', bridgeTier: 'native-fallback', localSessionId: 'sess_abc123', seq: 1, ts: '2026-12-29T05:43:41.309Z' } }),
+      JSON.stringify({ event: { type: 'message.delta', text: '你好，', seq: 2, ts: '2026-12-29T05:43:42.000Z' } }),
+      JSON.stringify({ event: { type: 'message.delta', text: '世界！', seq: 3, ts: '2026-12-29T05:43:42.100Z' } }),
+      JSON.stringify({ event: { type: 'run.finished', status: 'completed', summary: '你好，世界！', metrics: { durationMs: 1200, inputTokens: 100, outputTokens: 20, filesChanged: 0 }, seq: 4, ts: '2026-12-29T05:43:42.500Z' } }),
+    ].join('\n'))
+    expect(formatted.some(e => e.kind === 'output' && e.body === '你好，世界！')).toBe(true)
+    expect(formatted.some(e => e.body?.includes('step_update'))).toBe(false)
+
+    // Raw JSONL formatter pretty-prints and unwraps nested JSON inside `line`
+    const prettyRecords = formatJsonlRecords(
+      JSON.stringify({ stream: 'stdout', ts: '2026-12-29T05:43:41.307Z', line: '{"event":"init","ok":true}' }),
+    )
+    expect(prettyRecords).toHaveLength(1)
+    expect(prettyRecords[0].tag).toBe('stdout')
+    expect(prettyRecords[0].pretty).toContain('"event": "init"')
+    expect(prettyRecords[0].pretty).not.toContain('\\"event\\"')
   })
 
   it('renders all 4 agent states on LocalAgentsPage and triggers bridge install & use-in-chat', async () => {
@@ -293,6 +314,16 @@ describe('DiffDrawer & LocalAgentsPage', () => {
     expect(screen.getByTestId('agent-card-antigravity').getAttribute('data-state')).toBe('needs-auth')
     expect(screen.getByTestId('agent-card-custom:aider').getAttribute('data-state')).toBe('not-installed')
     expect(screen.getByTestId('agent-card-custom:goose').getAttribute('data-state')).toBe('unavailable')
+
+    // Grouped compact list view renders status sections and expands details on demand
+    expect(screen.getByTestId('agents-list-view')).toBeTruthy()
+    expect(screen.getByTestId('agent-group-ready')).toBeTruthy()
+    expect(screen.getByTestId('agent-group-needs-auth')).toBeTruthy()
+    expect(screen.getByTestId('agent-group-not-installed')).toBeTruthy()
+    expect(screen.getByTestId('agent-group-unavailable')).toBeTruthy()
+    expect(screen.queryByTestId('agent-details-claude')).toBeNull()
+    fireEvent.click(screen.getByTestId('toggle-details-claude'))
+    expect(screen.getByTestId('agent-details-claude').textContent).toContain('/usr/local/bin/claude')
 
     fireEvent.click(screen.getByTestId('install-bridge-codex'))
     await waitFor(() => {

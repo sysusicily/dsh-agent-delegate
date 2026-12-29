@@ -1,10 +1,14 @@
 import type { RemoteResult, TypertRemoteContribution, TypertRemoteNamespace } from '@deepseek-ai/dsh-typert-protocol'
+import type { MultiAgentComparisonReport } from '../shared/compare.js'
+import type { AgentLoginLaunchResult, DiscoveredModelsResult, ModelConfigLaunchResult } from '../shared/models.js'
 import type {
+  AgentInstallResult,
   ApprovalDecision,
   BridgeInstallResult,
   DelegationRunSnapshot,
   ExplicitDelegationMetadata,
   LocalAgentId,
+  LocalAgentProbeStatus,
   LocalAgentSettings,
   LocalAgentStatusReport,
   PollEventsResult,
@@ -22,8 +26,22 @@ function strictCodec(typeSymbol: string, parse: (value: unknown) => unknown): Ty
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface TypertRemoteMap {
     'agentDelegate/probeLocalAgents'(force?: boolean, signal?: AbortSignal): Promise<RemoteResult<LocalAgentStatusReport>>
+    'agentDelegate/probeLocalAgent'(agentId: LocalAgentId, signal?: AbortSignal): Promise<RemoteResult<LocalAgentProbeStatus>>
+    'agentDelegate/testLocalAgent'(agentId: LocalAgentId, signal?: AbortSignal): Promise<RemoteResult<LocalAgentProbeStatus>>
+    'agentDelegate/discoverLocalAgentModels'(agentId: LocalAgentId, signal?: AbortSignal): Promise<RemoteResult<DiscoveredModelsResult>>
+    'agentDelegate/launchLocalAgentModelConfig'(
+      agentId: LocalAgentId,
+      target?: 'terminal' | 'config-file',
+      signal?: AbortSignal,
+    ): Promise<RemoteResult<ModelConfigLaunchResult>>
+    'agentDelegate/launchLocalAgentLogin'(
+      agentId: LocalAgentId,
+      signal?: AbortSignal,
+    ): Promise<RemoteResult<AgentLoginLaunchResult>>
+    'agentDelegate/installLocalAgent'(agentId: LocalAgentId, signal?: AbortSignal): Promise<RemoteResult<AgentInstallResult>>
     'agentDelegate/installLocalAgentBridge'(agentId: LocalAgentId, signal?: AbortSignal): Promise<RemoteResult<BridgeInstallResult>>
     'agentDelegate/listLocalAgentRuns'(sessionId?: string, signal?: AbortSignal): Promise<RemoteResult<DelegationRunSnapshot[]>>
+    'agentDelegate/compareLocalAgentRuns'(runIds?: string[], sessionId?: string, signal?: AbortSignal): Promise<RemoteResult<MultiAgentComparisonReport>>
     'agentDelegate/pollLocalAgentEvents'(runId: string, afterSeq?: number, signal?: AbortSignal): Promise<RemoteResult<PollEventsResult>>
     'agentDelegate/resolveLocalAgentApproval'(
       runId: string,
@@ -66,6 +84,12 @@ const optionalNumberCodec = strictCodec('number|undefined', v => {
   if (v !== undefined && typeof v !== 'number') throw new Error('dsh-agent-delegate: optional number invalid')
   return v
 })
+const optionalStringArrayCodec = strictCodec('string[]|undefined', v => {
+  if (v !== undefined && (!Array.isArray(v) || v.some(x => typeof x !== 'string'))) {
+    throw new Error('dsh-agent-delegate: optional string array invalid')
+  }
+  return v
+})
 const objectCodec = strictCodec('object', v => {
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('dsh-agent-delegate: argument must be an object')
   return v
@@ -83,6 +107,69 @@ export const agentDelegateRemote: TypertRemoteContribution = {
       parameters: [{ name: 'force', wire: 'force', source: 'json', codec: optionalBooleanCodec }],
       cancellation: { parameter: 'signal' },
       result: identity('dsh-agent-delegate#LocalAgentStatusReport'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/probeLocalAgent',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'probeLocalAgent',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'agentId', wire: 'agentId', source: 'json', codec: stringCodec }],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#LocalAgentProbeStatus'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/testLocalAgent',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'testLocalAgent',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'agentId', wire: 'agentId', source: 'json', codec: stringCodec }],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#LocalAgentProbeStatus'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/discoverLocalAgentModels',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'discoverLocalAgentModels',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'agentId', wire: 'agentId', source: 'json', codec: stringCodec }],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#DiscoveredModelsResult'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/launchLocalAgentModelConfig',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'launchLocalAgentModelConfig',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'agentId', wire: 'agentId', source: 'json', codec: stringCodec },
+        { name: 'target', wire: 'target', source: 'json', codec: optionalStringCodec },
+      ],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#ModelConfigLaunchResult'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/launchLocalAgentLogin',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'launchLocalAgentLogin',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'agentId', wire: 'agentId', source: 'json', codec: stringCodec }],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#AgentLoginLaunchResult'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/installLocalAgent',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'installLocalAgent',
+      invocation: { kind: 'direct' },
+      parameters: [{ name: 'agentId', wire: 'agentId', source: 'json', codec: stringCodec }],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#AgentInstallResult'),
     },
     {
       id: '@sysusicily/dsh-agent-delegate#agentDelegate/installLocalAgentBridge',
@@ -103,6 +190,19 @@ export const agentDelegateRemote: TypertRemoteContribution = {
       parameters: [{ name: 'sessionId', wire: 'sessionId', source: 'json', codec: optionalStringCodec }],
       cancellation: { parameter: 'signal' },
       result: identity('dsh-agent-delegate#DelegationRunSnapshot[]'),
+    },
+    {
+      id: '@sysusicily/dsh-agent-delegate#agentDelegate/compareLocalAgentRuns',
+      service: 'agentDelegate',
+      namespace: 'agentDelegate',
+      method: 'compareLocalAgentRuns',
+      invocation: { kind: 'direct' },
+      parameters: [
+        { name: 'runIds', wire: 'runIds', source: 'json', codec: optionalStringArrayCodec },
+        { name: 'sessionId', wire: 'sessionId', source: 'json', codec: optionalStringCodec },
+      ],
+      cancellation: { parameter: 'signal' },
+      result: identity('dsh-agent-delegate#MultiAgentComparisonReport'),
     },
     {
       id: '@sysusicily/dsh-agent-delegate#agentDelegate/pollLocalAgentEvents',
@@ -212,8 +312,18 @@ export const agentDelegateRemote: TypertRemoteContribution = {
 
 export interface AgentDelegateApi {
   probeLocalAgents(force?: boolean): Promise<LocalAgentStatusReport>
+  probeLocalAgent?(agentId: LocalAgentId): Promise<LocalAgentProbeStatus>
+  testLocalAgent?(agentId: LocalAgentId): Promise<LocalAgentProbeStatus>
+  discoverLocalAgentModels?(agentId: LocalAgentId): Promise<DiscoveredModelsResult>
+  launchLocalAgentModelConfig?(
+    agentId: LocalAgentId,
+    target?: 'terminal' | 'config-file',
+  ): Promise<ModelConfigLaunchResult>
+  launchLocalAgentLogin?(agentId: LocalAgentId): Promise<AgentLoginLaunchResult>
+  installLocalAgent?(agentId: LocalAgentId): Promise<AgentInstallResult>
   installLocalAgentBridge(agentId: LocalAgentId): Promise<BridgeInstallResult>
   listLocalAgentRuns(sessionId?: string): Promise<DelegationRunSnapshot[]>
+  compareLocalAgentRuns?(runIds?: string[], sessionId?: string): Promise<MultiAgentComparisonReport>
   pollLocalAgentEvents(runId: string, afterSeq?: number): Promise<PollEventsResult>
   resolveLocalAgentApproval(
     runId: string,

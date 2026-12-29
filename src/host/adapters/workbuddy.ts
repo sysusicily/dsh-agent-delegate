@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -10,6 +10,7 @@ import type {
   RunMetrics,
   UaepToolKind,
 } from '../../shared/protocol.js'
+import { buildSanitizedEnv } from '../sandbox.js'
 import { runViaAcp } from './acp-client.js'
 import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
@@ -30,9 +31,12 @@ export interface WorkBuddyLaunchSpec {
   baseArgs: string[]
   displayPath: string
   source: 'cli' | 'desktop-bundle'
+  cliName?: string
+  configDirName: '.workbuddy' | '.codebuddy'
+  desktopAppPath?: string
 }
 
-function defaultDesktopBundleCandidates(): string[] {
+export function defaultWorkBuddyDesktopBundleCandidates(): string[] {
   const candidates: string[] = []
   if (process.platform === 'darwin') {
     candidates.push(
@@ -53,6 +57,87 @@ function defaultDesktopBundleCandidates(): string[] {
     )
   }
   return candidates
+}
+
+function inferConfigDirForCli(binPathOrName: string): '.workbuddy' | '.codebuddy' {
+  const base = binPathOrName.split(/[/\\]/).pop()?.toLowerCase() ?? ''
+  if (base.startsWith('codebuddy') || base === 'cbc' || base.startsWith('cbc.')) {
+    return '.codebuddy'
+  }
+  return '.workbuddy'
+}
+
+function inferDesktopAppPath(bundlePath: string): string | undefined {
+  const match = bundlePath.match(/^(.+?\.app)(?:\/|$)/)
+  return match?.[1]
+}
+
+export async function resolveDefaultWorkBuddyLaunchSpec(options: {
+  binary?: string
+  desktopBundlePaths?: readonly string[]
+  signal?: AbortSignal
+  which?: (cmd: string, signal?: AbortSignal) => Promise<string | undefined>
+  pathExists?: (p: string) => boolean
+} = {}): Promise<WorkBuddyLaunchSpec | undefined> {
+  const resolveBin = options.which ?? whichBinary
+  const fileExists = options.pathExists ?? existsSync
+  const bundles = options.desktopBundlePaths ?? defaultWorkBuddyDesktopBundleCandidates()
+
+  if (options.binary) {
+    const resolved = await resolveBin(options.binary, options.signal)
+    if (!resolved) return undefined
+    if (resolved.endsWith('.mjs') || resolved.endsWith('.cjs')) {
+      const isCodeBuddy = /CodeBuddy\.app|\/CodeBuddy\//i.test(resolved)
+      return {
+        command: process.execPath,
+        baseArgs: [resolved],
+        displayPath: resolved,
+        source: 'desktop-bundle',
+        configDirName: isCodeBuddy ? '.codebuddy' : '.workbuddy',
+        desktopAppPath: inferDesktopAppPath(resolved),
+      }
+    }
+    return {
+      command: resolved,
+      baseArgs: [],
+      displayPath: resolved,
+      source: 'cli',
+      cliName: options.binary,
+      configDirName: inferConfigDirForCli(resolved),
+    }
+  }
+
+  // 1. Check global PATH binaries
+  for (const cmd of ['workbuddy', 'codebuddy', 'cbc', 'codebuddy-code']) {
+    const found = await resolveBin(cmd, options.signal)
+    if (found) {
+      return {
+        command: found,
+        baseArgs: [],
+        displayPath: found,
+        source: 'cli',
+        cliName: cmd,
+        configDirName: inferConfigDirForCli(cmd),
+      }
+    }
+  }
+
+  // 2. Check bundled WorkBuddy Desktop CLI runtime (zero extra install!)
+  for (const bundlePath of bundles) {
+    if (fileExists(bundlePath)) {
+      const isCodeBuddy = /CodeBuddy\.app|\/CodeBuddy\//i.test(bundlePath)
+      return {
+        command: process.execPath,
+        baseArgs: [bundlePath],
+        displayPath: bundlePath,
+        source: 'desktop-bundle',
+        configDirName: isCodeBuddy ? '.codebuddy' : '.workbuddy',
+        desktopAppPath: inferDesktopAppPath(bundlePath),
+      }
+    }
+  }
+
+  return undefined
 }
 
 function mapWorkBuddyPermissionMode(mode: PermissionMode): string {
@@ -141,40 +226,15 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
   constructor(options: WorkBuddyAdapterOptions = {}) {
     this.binary = options.binary
     this.preferNative = options.preferNative ?? false
-    this.desktopBundlePaths = options.desktopBundlePaths ?? defaultDesktopBundleCandidates()
+    this.desktopBundlePaths = options.desktopBundlePaths ?? defaultWorkBuddyDesktopBundleCandidates()
   }
 
   async resolveLaunchSpec(signal?: AbortSignal): Promise<WorkBuddyLaunchSpec | undefined> {
-    if (this.binary) {
-      const resolved = await whichBinary(this.binary, signal)
-      if (!resolved) return undefined
-      if (resolved.endsWith('.mjs') || resolved.endsWith('.cjs')) {
-        return { command: process.execPath, baseArgs: [resolved], displayPath: resolved, source: 'desktop-bundle' }
-      }
-      return { command: resolved, baseArgs: [], displayPath: resolved, source: 'cli' }
-    }
-
-    // 1. Check global PATH binaries
-    for (const cmd of ['workbuddy', 'codebuddy', 'cbc', 'codebuddy-code']) {
-      const found = await whichBinary(cmd, signal)
-      if (found) {
-        return { command: found, baseArgs: [], displayPath: found, source: 'cli' }
-      }
-    }
-
-    // 2. Check bundled WorkBuddy Desktop CLI runtime (zero extra install!)
-    for (const bundlePath of this.desktopBundlePaths) {
-      if (existsSync(bundlePath)) {
-        return {
-          command: process.execPath,
-          baseArgs: [bundlePath],
-          displayPath: bundlePath,
-          source: 'desktop-bundle',
-        }
-      }
-    }
-
-    return undefined
+    return resolveDefaultWorkBuddyLaunchSpec({
+      binary: this.binary,
+      desktopBundlePaths: this.desktopBundlePaths,
+      signal,
+    })
   }
 
   async probe(signal: AbortSignal): Promise<LocalAgentProbeStatus> {
@@ -195,10 +255,13 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
     }
 
     let version: string | undefined
+    const sanitizedEnv = buildSanitizedEnv(this.id, process.env)
     try {
+      const probeEnv = buildWorkBuddySubprocessEnv(spec, sanitizedEnv)
       const { stdout } = await execFileAsync(spec.command, [...spec.baseArgs, '--version'], {
         signal,
         encoding: 'utf8',
+        env: probeEnv,
       })
       version = stdout.trim().split(/\s+/)[0] || stdout.trim()
     } catch (err) {
@@ -215,7 +278,7 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
       }
     }
 
-    const authenticated = checkWorkBuddyAuthPresence()
+    const authenticated = checkWorkBuddyAuthPresence(spec, sanitizedEnv)
     return {
       id: this.id,
       displayName: this.displayName,
@@ -226,7 +289,9 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
       bridgeTier: this.preferNative ? 'native-fallback' : 'bundled-acp',
       capabilities: this.capabilities,
       installHint: 'npm install -g @tencent-ai/codebuddy-code (or install WorkBuddy Desktop)',
-      loginHint: 'Sign in inside WorkBuddy Desktop or run `codebuddy`',
+      loginHint: spec.source === 'desktop-bundle'
+        ? 'WorkBuddy 桌面端凭证受应用加密保护，请点击「去登录」通过浏览器完成一次 CLI 账号授权（不会影响桌面端登录态）'
+        : `Run \`${spec.cliName ?? 'codebuddy'}\` and type \`/login\` to sign in`,
       probedAt: new Date().toISOString(),
       latencyMs: Date.now() - t0,
     }
@@ -243,6 +308,9 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
       }
     }
 
+    const effectiveEnv = buildWorkBuddySubprocessEnv(spec, input.env)
+    const runInput: AdapterRunInput = { ...input, env: effectiveEnv }
+
     // Tier 1: WorkBuddy native built-in `--acp --acp-transport stdio`
     if (!this.preferNative) {
       const acpArgs = [
@@ -251,8 +319,12 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
       ]
       const acpRes = await runViaAcp(
         { command: spec.command, args: acpArgs, bridgeTier: 'bundled-acp' },
-        input,
+        runInput,
       )
+      // If ACP returned an auth error, surface AUTH_REQUIRED directly instead of retrying stream-json
+      if (acpRes.status === 'failed' && !acpRes.localSessionId && isWorkBuddyAuthError(acpRes.error)) {
+        return { ...acpRes, errorCode: acpRes.errorCode ?? 'AUTH_REQUIRED' }
+      }
       // If ACP succeeded, aborted, or produced real progress, return directly; otherwise fall back to stream-json
       if (acpRes.status === 'completed' || acpRes.status === 'aborted' || acpRes.localSessionId) {
         return acpRes
@@ -260,7 +332,7 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
     }
 
     // Tier 2: Headless `--output-format stream-json --verbose`
-    return this.runStreamJson(spec, input)
+    return this.runStreamJson(spec, runInput)
   }
 
   private async runStreamJson(
@@ -280,7 +352,7 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
     const child = spawn(spec.command, args, {
       cwd: input.cwd,
       env: input.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -320,7 +392,7 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
               detail: typeof obj.detail === 'string' ? obj.detail : '',
             })
             try {
-              child.stdin?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
+              ;(child.stdin as NodeJS.WritableStream | null)?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
             } catch {
               // Ignore closed stdin
             }
@@ -440,7 +512,7 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
     }
 
     const stderrText = stderrChunks.join('').trim()
-    if (!errorCode && /not logged in|unauthorized|auth required|please login/i.test(stderrText)) {
+    if (!errorCode && isWorkBuddyAuthError(`${errorMsg ?? ''}\n${finalSummary}\n${stderrText}`)) {
       errorCode = 'AUTH_REQUIRED'
     }
 
@@ -457,17 +529,144 @@ export class WorkBuddyAdapter implements LocalAgentAdapter {
   }
 }
 
+const WORKBUDDY_AUTH_ERROR_RE =
+  /AUTH_REQUIRED|not logged in|unauthorized|auth(?:entication)? required|please (?:use\s*)?\/?login|需要身份验证|请使用\s*\/login|请先登录|登录账号|未登录/i
+
+export const WORKBUDDY_STANDALONE_CLI_AUTH_FILENAME = 'dsh-cli.info'
+
+export function isWorkBuddyAuthError(text?: string): boolean {
+  if (!text) return false
+  return WORKBUDDY_AUTH_ERROR_RE.test(text)
+}
+
 /**
- * Presence-only local login detection for WorkBuddy / CodeBuddy.
- * Never reads or returns credential/keyblob contents.
+ * Dedicated standalone CLI auth session file path for WorkBuddy Desktop bundled runtime.
+ *
+ * WorkBuddy Desktop (Electron) encrypts its own `auth/workbuddy-desktop.info` using
+ * managed at-rest encryption keys that are NOT available to external standalone CLI
+ * processes (`AtRestEncryption unavailable ... category=missing-key role=cbc`).
+ * Using a dedicated `dsh-cli.info` file keeps Desktop's encrypted login untouched while
+ * letting standalone `/login` sessions persist and be read cleanly by CLI / ACP runs.
  */
-function checkWorkBuddyAuthPresence(): boolean {
-  if (process.env.WORKBUDDY_API_KEY || process.env.CODEBUDDY_API_KEY) return true
-  const home = homedir()
-  return (
-    existsSync(join(home, '.workbuddy', 'user-state.json'))
-    || existsSync(join(home, '.workbuddy', 'keyblob'))
-    || existsSync(join(home, '.workbuddy', 'settings.json'))
-    || existsSync(join(home, '.codebuddy', 'settings.json'))
-  )
+export function getWorkBuddyStandaloneAuthFilePath(
+  spec: WorkBuddyLaunchSpec,
+  homeDir: string = homedir(),
+): string {
+  return join(homeDir, spec.configDirName, 'auth', WORKBUDDY_STANDALONE_CLI_AUTH_FILENAME)
+}
+
+function isElectronEncryptedDesktopAuthFilename(filename: string): boolean {
+  const lower = filename.toLowerCase()
+  return lower === 'workbuddy-desktop.info' || lower === 'codebuddy-desktop.info'
+}
+
+function findFirstStandaloneCliAuthInfoFile(authDir: string): string | undefined {
+  try {
+    if (!existsSync(authDir)) return undefined
+    const entries = readdirSync(authDir)
+    const standalone = entries.find(
+      name => name.endsWith('.info') && !isElectronEncryptedDesktopAuthFilename(name),
+    )
+    if (standalone) return join(authDir, standalone)
+  } catch {
+    // Ignore unreadable directory
+  }
+  return undefined
+}
+
+/**
+ * Resolve an existing standalone-readable WorkBuddy / CodeBuddy auth session file
+ * (presence-only: NEVER reads or returns file contents).
+ *
+ * Explicitly ignores Electron-encrypted `workbuddy-desktop.info` / `codebuddy-desktop.info`
+ * because external CLI processes cannot decrypt Desktop's at-rest encrypted session.
+ */
+export function resolveWorkBuddyAuthFilePath(
+  spec: WorkBuddyLaunchSpec,
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    homeDir?: string
+    pathExists?: (p: string) => boolean
+  } = {},
+): string | undefined {
+  const fileExists = options.pathExists ?? existsSync
+  const home = options.homeDir ?? homedir()
+
+  const override = env.CODEBUDDY_AUTH_FILE_PATH?.trim()
+  if (override && fileExists(override)) return override
+
+  const standalonePath = getWorkBuddyStandaloneAuthFilePath(spec, home)
+  if (fileExists(standalonePath)) return standalonePath
+
+  if (spec.source === 'cli') {
+    const cliAuthDir = join(home, spec.configDirName, 'auth')
+    if (options.pathExists) {
+      const cliDefault = join(cliAuthDir, 'codebuddy-cli.info')
+      if (fileExists(cliDefault)) return cliDefault
+      return undefined
+    }
+    return findFirstStandaloneCliAuthInfoFile(cliAuthDir)
+  }
+
+  return undefined
+}
+
+/**
+ * Align the subprocess environment with the resolved WorkBuddy Desktop runtime so that
+ * `codebuddy-lite-wb.mjs` uses `~/.workbuddy` for config and the dedicated standalone
+ * `dsh-cli.info` auth path (matching `probe()` and `launchLocalAgentLogin('workbuddy')`),
+ * avoiding Electron-encrypted `workbuddy-desktop.info` (`missing-key`) and `~/.codebuddy`.
+ */
+export function buildWorkBuddySubprocessEnv(
+  spec: WorkBuddyLaunchSpec,
+  baseEnv: Record<string, string>,
+  options: {
+    homeDir?: string
+  } = {},
+): Record<string, string> {
+  const env: Record<string, string> = { ...baseEnv }
+  if (spec.source !== 'desktop-bundle') return env
+
+  const home = options.homeDir ?? env.HOME ?? env.USERPROFILE ?? homedir()
+  const configDir = join(home, spec.configDirName)
+
+  if (!env.CODEBUDDY_CONFIG_DIR?.trim()) {
+    env.CODEBUDDY_CONFIG_DIR = configDir
+  }
+  if (!env.WORKBUDDY_CONFIG_DIR?.trim()) {
+    env.WORKBUDDY_CONFIG_DIR = configDir
+  }
+  if (!env.CODEBUDDY_AUTH_FILE_PATH?.trim()) {
+    env.CODEBUDDY_AUTH_FILE_PATH = getWorkBuddyStandaloneAuthFilePath(spec, home)
+  }
+  return env
+}
+
+/**
+ * Presence-only local login detection aligned to what standalone CLI execution can
+ * actually authenticate with.
+ * - Accepts explicit API key / auth token env vars (`WORKBUDDY_API_KEY`, `CODEBUDDY_API_KEY`, `CODEBUDDY_AUTH_TOKEN`).
+ * - Accepts an explicit existing `CODEBUDDY_AUTH_FILE_PATH`.
+ * - Accepts standalone CLI auth files (`dsh-cli.info`, `auth.json`, or non-desktop CLI `.info`).
+ * - Does NOT treat non-auth files (`user-state.json`, `settings.json`, bare `keyblob`) or
+ *   Electron-encrypted `workbuddy-desktop.info` as CLI-authenticated.
+ * Never reads or returns credential contents.
+ */
+export function checkWorkBuddyAuthPresence(
+  spec: WorkBuddyLaunchSpec,
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    homeDir?: string
+    pathExists?: (p: string) => boolean
+  } = {},
+): boolean {
+  if (env.WORKBUDDY_API_KEY?.trim() || env.CODEBUDDY_API_KEY?.trim() || env.CODEBUDDY_AUTH_TOKEN?.trim()) {
+    return true
+  }
+  const fileExists = options.pathExists ?? existsSync
+  const home = options.homeDir ?? homedir()
+  if (resolveWorkBuddyAuthFilePath(spec, env, { homeDir: home, pathExists: options.pathExists })) {
+    return true
+  }
+  return fileExists(join(home, spec.configDirName, 'auth.json'))
 }

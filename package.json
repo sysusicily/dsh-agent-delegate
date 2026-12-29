@@ -54,6 +54,8 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "dev:web": "bash scripts/dev-web.sh",
+    "start:web": "bash scripts/dev-web.sh",
     "check:boundary": "node scripts/check-boundary.mjs",
     "clean": "rm -rf lib tsconfig.tsbuildinfo",
     "prepack": "npm run build",

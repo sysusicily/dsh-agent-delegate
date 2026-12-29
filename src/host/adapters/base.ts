@@ -46,6 +46,35 @@ export interface LocalAgentAdapter {
   run(input: AdapterRunInput): Promise<AdapterRunOutcome>
 }
 
+const AUTH_ERROR_PATTERNS: readonly RegExp[] = [
+  /\bAUTH_REQUIRED\b/i,
+  /authentication\s+required/i,
+  /\bnot\s+logged\s+in\b/i,
+  /\bnot\s+authenticated\b/i,
+  /\bunauthenticated\b/i,
+  /\bunauthorized\b/i,
+  /please\s+(?:use\s+\/login|log\s*in|sign\s*in)/i,
+  /\bagent\s+login\b/i,
+  /no\s+auth\s+type\s+is\s+selected/i,
+  /login\s+required/i,
+  /(?:invalid|missing|expired)\s+(?:api[\s_-]?key|token|credentials?)/i,
+  /api[\s_-]?key\s+(?:is\s+)?(?:required|not\s+set|missing)/i,
+  /(?:api[\s_-]?key|token)[^\n]*(?:not\s+found|missing|not\s+set)/i,
+  /environment\s+variable\s+not\s+found/i,
+  /no\s+authenticated\s+integrations/i,
+  /\binvalid_grant\b/i,
+  /AtRestEncryption.*missing-key/i,
+  /未登录|请先登录|需要登录|登录已过期|需要身份验证|身份验证失败|认证失败|鉴权失败|鉴权未完成|凭证无效|无有效凭证/,
+]
+
+/**
+ * Shared classifier for authentication/login failures emitted by local CLI / ACP agents.
+ */
+export function isAuthErrorText(text?: string): boolean {
+  if (!text) return false
+  return AUTH_ERROR_PATTERNS.some(pattern => pattern.test(text))
+}
+
 /**
  * Resilient chunked NDJSON / JSONL line parser that handles partial UTF-8 chunks
  * and gracefully passes non-JSON diagnostic lines without throwing.

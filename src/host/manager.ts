@@ -1,8 +1,13 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, type WriteStream } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  buildMultiAgentComparison,
+  type MultiAgentComparisonReport,
+} from '../shared/compare.js'
+import { normalizeConfiguredModel } from '../shared/models.js'
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_LOCAL_AGENT_SETTINGS,
@@ -28,7 +33,7 @@ import {
 } from '../shared/protocol.js'
 import type { LocalAgentAdapter } from './adapters/base.js'
 import { captureWorkspaceBaseline, captureWorkspaceDiffs } from './diff-capture.js'
-import { runLogFilePath, runsLogDirectory, settingsFilePath } from './profile.js'
+import { runHistoryFilePath, runLogFilePath, runsLogDirectory, settingsFilePath } from './profile.js'
 import { buildSanitizedEnv, checkDestructiveCommand, validateWorkspaceCwd } from './sandbox.js'
 
 const execFileAsync = promisify(execFile)
@@ -62,6 +67,8 @@ export interface LocalAgentManagerOptions {
   adapters: Map<LocalAgentId, LocalAgentAdapter>
   settings?: Partial<LocalAgentSettings>
   approvalTimeoutMs?: number
+  /** Optional lifecycle hook invoked whenever a delegation run reaches a terminal state. */
+  onRunFinished?: (result: DelegationRunResult) => void
 }
 
 class AsyncSemaphore {
@@ -123,9 +130,11 @@ export class LocalAgentManager {
   private readonly adapters: Map<LocalAgentId, LocalAgentAdapter>
   private settings: LocalAgentSettings
   private readonly approvalTimeoutMs: number
+  private readonly onRunFinished?: (result: DelegationRunResult) => void
   private readonly semaphore: AsyncSemaphore
   private readonly workspaceWriteLocks = new Map<string, AsyncSemaphore>()
   private readonly runs = new Map<string, ActiveRunRecord>()
+  private readonly historicalRuns = new Map<string, DelegationRunSnapshot>()
   /** Maps `${dshSessionId}::${agentId}` -> localSessionId for resume continuity. */
   private readonly sessionResumeMap = new Map<string, string>()
 
@@ -133,15 +142,45 @@ export class LocalAgentManager {
     this.profileDir = options.profileDir
     this.adapters = options.adapters
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
+    this.onRunFinished = options.onRunFinished
     this.settings = this.loadSettings(options.settings)
     this.semaphore = new AsyncSemaphore(this.settings.maxConcurrency)
+    this.loadHistoricalRuns()
   }
 
   getSettings(): LocalAgentSettings {
-    return { ...this.settings, customAgents: [...this.settings.customAgents] }
+    return {
+      ...this.settings,
+      customAgents: [...this.settings.customAgents],
+      agentModels: { ...(this.settings.agentModels ?? {}) },
+      agentModelPresets: Object.fromEntries(
+        Object.entries(this.settings.agentModelPresets ?? {}).map(([k, v]) => [k, [...v]]),
+      ),
+    }
   }
 
   saveSettings(patch: Partial<LocalAgentSettings>): LocalAgentSettings {
+    const nextAgentModels: Record<string, string> = {}
+    const mergedModels = patch.agentModels !== undefined
+      ? patch.agentModels
+      : (this.settings.agentModels ?? {})
+    for (const [k, v] of Object.entries(mergedModels)) {
+      const clean = normalizeConfiguredModel(v)
+      if (clean) nextAgentModels[k] = clean
+    }
+
+    const nextAgentModelPresets: Record<string, string[]> = {}
+    const mergedPresets = patch.agentModelPresets !== undefined
+      ? patch.agentModelPresets
+      : (this.settings.agentModelPresets ?? {})
+    for (const [k, list] of Object.entries(mergedPresets)) {
+      if (!Array.isArray(list)) continue
+      const dedup = Array.from(
+        new Set(list.map(m => normalizeConfiguredModel(m)).filter((m): m is string => Boolean(m))),
+      )
+      if (dedup.length > 0) nextAgentModelPresets[k] = dedup
+    }
+
     this.settings = {
       ...this.settings,
       ...patch,
@@ -149,6 +188,8 @@ export class LocalAgentManager {
       totalTimeoutSeconds: Math.max(30, Math.min(1800, patch.totalTimeoutSeconds ?? this.settings.totalTimeoutSeconds)),
       idleTimeoutSeconds: Math.max(15, Math.min(900, patch.idleTimeoutSeconds ?? this.settings.idleTimeoutSeconds)),
       customAgents: patch.customAgents ?? this.settings.customAgents,
+      agentModels: nextAgentModels,
+      agentModelPresets: nextAgentModelPresets,
     }
     this.semaphore.setLimit(this.settings.maxConcurrency)
     try {
@@ -176,11 +217,17 @@ export class LocalAgentManager {
       ...fromDisk,
       ...overrides,
       customAgents: overrides?.customAgents ?? fromDisk.customAgents ?? [],
+      agentModels: overrides?.agentModels ?? fromDisk.agentModels ?? {},
+      agentModelPresets: overrides?.agentModelPresets ?? fromDisk.agentModelPresets ?? {},
     }
   }
 
   registerAdapter(adapter: LocalAgentAdapter): void {
     this.adapters.set(adapter.id, adapter)
+  }
+
+  unregisterAdapter(agentId: LocalAgentId): boolean {
+    return this.adapters.delete(agentId)
   }
 
   getAdapter(agentId: LocalAgentId): LocalAgentAdapter | undefined {
@@ -196,17 +243,35 @@ export class LocalAgentManager {
   }
 
   listRuns(sessionId?: string): DelegationRunSnapshot[] {
-    const out: DelegationRunSnapshot[] = []
-    for (const rec of this.runs.values()) {
-      if (sessionId && rec.snapshot.sessionId !== sessionId) continue
-      out.push(this.cloneSnapshot(rec.snapshot))
+    const merged = new Map<string, DelegationRunSnapshot>()
+    for (const [id, snap] of this.historicalRuns.entries()) {
+      if (sessionId && snap.sessionId !== sessionId) continue
+      merged.set(id, this.cloneSnapshot(snap))
     }
-    return out.sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    for (const [id, rec] of this.runs.entries()) {
+      if (sessionId && rec.snapshot.sessionId !== sessionId) continue
+      merged.set(id, this.cloneSnapshot(rec.snapshot))
+    }
+    return [...merged.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt))
   }
 
   getRun(runId: string): DelegationRunSnapshot | undefined {
     const rec = this.runs.get(runId)
-    return rec ? this.cloneSnapshot(rec.snapshot) : undefined
+    if (rec) return this.cloneSnapshot(rec.snapshot)
+    const hist = this.historicalRuns.get(runId)
+    return hist ? this.cloneSnapshot(hist) : undefined
+  }
+
+  compareRuns(runIds?: readonly string[], sessionId?: string): MultiAgentComparisonReport {
+    let selected: DelegationRunSnapshot[]
+    if (runIds && runIds.length > 0) {
+      selected = runIds
+        .map(id => this.getRun(id))
+        .filter((r): r is DelegationRunSnapshot => r !== undefined)
+    } else {
+      selected = this.listRuns(sessionId)
+    }
+    return buildMultiAgentComparison(selected)
   }
 
   readRunRawLog(runId: string): string {
@@ -375,6 +440,18 @@ export class LocalAgentManager {
       stepIndexByCallId: new Map(),
     }
     this.runs.set(runId, rec)
+    this.writeLogLine(rec, {
+      meta: {
+        runId,
+        sessionId: exec?.sessionId,
+        agent: args.agent,
+        displayName: adapter.displayName,
+        prompt: args.prompt,
+        cwd,
+        permissionMode,
+        startedAt,
+      },
+    })
 
     const onHostAbort = () => this.abortRunRecord(rec, 'aborted', 'Aborted by DSH host')
     if (exec?.signal) {
@@ -422,10 +499,23 @@ export class LocalAgentManager {
           ? this.sessionResumeMap.get(`${exec.sessionId}::${args.agent}`)
           : undefined
 
-      const env = buildSanitizedEnv(args.agent)
+      const customCfg = args.agent.startsWith('custom:')
+        ? this.settings.customAgents.find(c => {
+            const fullId = c.id.startsWith('custom:') ? c.id : `custom:${c.id}`
+            return fullId === args.agent
+          })
+        : undefined
+      const env = buildSanitizedEnv(args.agent, process.env, [], customCfg?.envPrefixes ?? [])
       this.armTotalWatchdog(rec, timeoutSec * 1000)
       this.armIdleWatchdog(rec)
       rec.snapshot.status = 'running'
+
+      const effectiveModel =
+        normalizeConfiguredModel(args.model)
+        ?? normalizeConfiguredModel(this.settings.agentModels?.[args.agent])
+      if (effectiveModel) {
+        rec.snapshot.model = effectiveModel
+      }
 
       const outcome = await adapter.run({
         runId,
@@ -433,7 +523,7 @@ export class LocalAgentManager {
         cwd: effectiveCwd,
         permissionMode,
         resumeSessionId,
-        model: args.model,
+        model: effectiveModel,
         env,
         signal: abortController.signal,
         emit: payload => {
@@ -800,7 +890,87 @@ export class LocalAgentManager {
       rec.snapshot.metrics = metrics
       rec.snapshot.finishedAt = rec.snapshot.finishedAt ?? new Date().toISOString()
     }
-    return this.cloneSnapshot(rec.snapshot) as DelegationRunResult
+    const result = this.cloneSnapshot(rec.snapshot) as DelegationRunResult
+    this.recordHistoricalRun(result)
+    try {
+      this.onRunFinished?.(result)
+    } catch {
+      // Non-fatal lifecycle callback error
+    }
+    return result
+  }
+
+  private loadHistoricalRuns(): void {
+    // 1. Load structured run history index from `<profileDir>/agent-delegate/runs-history.json`
+    try {
+      const historyPath = runHistoryFilePath(this.profileDir)
+      if (existsSync(historyPath)) {
+        const parsed = JSON.parse(readFileSync(historyPath, 'utf8')) as unknown
+        if (Array.isArray(parsed)) {
+          for (const raw of parsed) {
+            if (raw && typeof raw === 'object' && typeof (raw as DelegationRunSnapshot).runId === 'string') {
+              const snap = raw as DelegationRunSnapshot
+              this.historicalRuns.set(snap.runId, snap)
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt or unreadable history index
+    }
+
+    // 2. Backfill any legacy `.jsonl` run logs from `<profileDir>/local-agent-runs/`
+    try {
+      const dir = runsLogDirectory(this.profileDir)
+      if (!existsSync(dir)) return
+      const files = readdirSync(dir).filter(f => f.endsWith('.jsonl'))
+      let added = false
+      for (const file of files) {
+        const runId = file.slice(0, -'.jsonl'.length)
+        if (!runId || this.historicalRuns.has(runId)) continue
+        const recovered = recoverSnapshotFromJsonl(join(dir, file), runId, this.adapters)
+        if (recovered) {
+          this.historicalRuns.set(runId, recovered)
+          added = true
+        }
+      }
+      if (added) {
+        this.persistHistoricalRuns()
+      }
+    } catch {
+      // Non-fatal if run log directory is absent or unreadable
+    }
+  }
+
+  private recordHistoricalRun(snapshot: DelegationRunSnapshot): void {
+    this.historicalRuns.set(snapshot.runId, this.cloneSnapshot(snapshot))
+    this.persistHistoricalRuns()
+  }
+
+  private persistHistoricalRuns(): void {
+    try {
+      const sorted = [...this.historicalRuns.values()]
+        .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+        .slice(0, 200)
+        .map(snap => ({
+          ...snap,
+          // Keep persisted history compact while preserving summary, metrics, diffs metadata & logPath
+          steps: snap.steps.slice(-30).map(s => ({
+            ...s,
+            inputPreview: s.inputPreview?.slice(0, 400),
+            outputPreview: s.outputPreview?.slice(0, 400),
+          })),
+          diffs: snap.diffs.map(d => ({
+            ...d,
+            patch: d.patch.slice(0, 2000),
+          })),
+        }))
+      const historyPath = runHistoryFilePath(this.profileDir)
+      mkdirSync(join(this.profileDir, 'agent-delegate'), { recursive: true })
+      writeFileSync(historyPath, JSON.stringify(sorted, null, 2), 'utf8')
+    } catch {
+      // Non-fatal if profile directory is read-only in tests
+    }
   }
 
   private writeLogLine(rec: ActiveRunRecord, entry: unknown): void {
@@ -843,4 +1013,179 @@ function sanitizeEventPayload(payload: UaepEventPayload): UaepEventPayload {
 
 function isTerminalStatus(status: DelegationRunSnapshot['status']): status is TerminalRunStatus {
   return status === 'completed' || status === 'failed' || status === 'aborted' || status === 'timeout'
+}
+
+const KNOWN_AGENT_DISPLAY_NAMES: Record<string, string> = {
+  workbuddy: 'WorkBuddy',
+  claude: 'Claude Code',
+  codex: 'Codex (ChatGPT)',
+  cursor: 'Cursor Agent',
+  antigravity: 'Antigravity',
+  qwen: '千问 (Qwen Code)',
+  doubao: '豆包 (Doubao CLI)',
+  gemini: 'Gemini CLI',
+  opencode: 'OpenCode',
+  aider: 'Aider',
+}
+
+function inferAgentFromLogContent(
+  rawText: string,
+  adapters: Map<LocalAgentId, LocalAgentAdapter>,
+): { agent: LocalAgentId; displayName: string } {
+  let agent: LocalAgentId = 'custom:local'
+  if (/www\.workbuddy\.cn|workbuddy|codebuddy/i.test(rawText)) {
+    agent = 'workbuddy'
+  } else if (/CURSOR_API_KEY|cursor-agent|agent login/i.test(rawText)) {
+    agent = 'cursor'
+  } else if (/antigravity|step_update|conversation_id.*agent_response|unexpected argument \\?"chat\\?"/i.test(rawText)) {
+    agent = 'antigravity'
+  } else if (/claude-sonnet|claude-opus|claude-haiku|ANTHROPIC_API_KEY/i.test(rawText)) {
+    agent = 'claude'
+  } else if (/gpt-5-codex|OPENAI_API_KEY|codex/i.test(rawText)) {
+    agent = 'codex'
+  } else if (/qwen3|qwen-code|DASHSCOPE_API_KEY/i.test(rawText)) {
+    agent = 'qwen'
+  } else if (/doubao|ARK_API_KEY/i.test(rawText)) {
+    agent = 'doubao'
+  } else if (/gemini-2\.5|GEMINI_API_KEY/i.test(rawText)) {
+    agent = 'gemini'
+  } else if (/opencode/i.test(rawText)) {
+    agent = 'opencode'
+  } else if (/aider/i.test(rawText)) {
+    agent = 'aider'
+  }
+  const displayName = adapters.get(agent)?.displayName ?? KNOWN_AGENT_DISPLAY_NAMES[agent] ?? 'Local Agent'
+  return { agent, displayName }
+}
+
+function compactPreviewText(raw?: string, maxLen = 80): string {
+  const clean = (raw ?? '')
+    .replace(/\*\*/g, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[*#>\-\s]+/, '')
+    .trim()
+  if (!clean) return ''
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean
+}
+
+function recoverSnapshotFromJsonl(
+  logPath: string,
+  runId: string,
+  adapters: Map<LocalAgentId, LocalAgentAdapter>,
+): DelegationRunSnapshot | undefined {
+  try {
+    const raw = readFileSync(logPath, 'utf8')
+    if (!raw.trim()) return undefined
+    const lines = raw.split(/\r?\n/).filter(Boolean)
+
+    let meta: Partial<{
+      sessionId: string
+      agent: LocalAgentId
+      displayName: string
+      prompt: string
+      cwd: string
+      permissionMode: PermissionMode
+      startedAt: string
+    }> | undefined
+    let firstTs: string | undefined
+    let startedAt: string | undefined
+    let finishedAt: string | undefined
+    let status: DelegationRunSnapshot['status'] = 'completed'
+    let summary = ''
+    let error: string | undefined
+    let errorCode: string | undefined
+    let model: string | undefined
+    let localSessionId: string | undefined
+    let bridgeTier: DelegationRunSnapshot['bridgeTier']
+    let metrics: RunMetrics = { durationMs: 0, filesChanged: 0 }
+    let sawFinished = false
+
+    for (const line of lines) {
+      let parsed: Record<string, unknown>
+      try {
+        parsed = JSON.parse(line) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      if (typeof parsed.ts === 'string' && !firstTs) firstTs = parsed.ts
+      if (parsed.meta && typeof parsed.meta === 'object') {
+        meta = parsed.meta as typeof meta
+        continue
+      }
+      const ev = parsed.event as Record<string, unknown> | undefined
+      if (!ev || typeof ev !== 'object') continue
+      if (typeof ev.ts === 'string' && !firstTs) firstTs = ev.ts
+      if (ev.type === 'run.started') {
+        if (typeof ev.ts === 'string') startedAt = ev.ts
+        if (typeof ev.model === 'string') model = ev.model
+        if (typeof ev.localSessionId === 'string') localSessionId = ev.localSessionId
+        if (typeof ev.bridgeTier === 'string') bridgeTier = ev.bridgeTier as DelegationRunSnapshot['bridgeTier']
+      } else if (ev.type === 'run.finished') {
+        sawFinished = true
+        if (typeof ev.ts === 'string') finishedAt = ev.ts
+        if (typeof ev.status === 'string') status = ev.status as TerminalRunStatus
+        if (typeof ev.summary === 'string') summary = ev.summary
+        if (typeof ev.error === 'string') error = ev.error
+        if (typeof ev.errorCode === 'string') errorCode = ev.errorCode
+        if (ev.metrics && typeof ev.metrics === 'object') {
+          const m = ev.metrics as Partial<RunMetrics>
+          metrics = {
+            durationMs: typeof m.durationMs === 'number' ? m.durationMs : 0,
+            inputTokens: typeof m.inputTokens === 'number' ? m.inputTokens : undefined,
+            outputTokens: typeof m.outputTokens === 'number' ? m.outputTokens : undefined,
+            costUsd: typeof m.costUsd === 'number' ? m.costUsd : undefined,
+            filesChanged: typeof m.filesChanged === 'number' ? m.filesChanged : 0,
+          }
+        }
+      }
+    }
+
+    if (!sawFinished && !meta) return undefined
+
+    const inferred = meta?.agent
+      ? {
+          agent: meta.agent,
+          displayName: meta.displayName ?? adapters.get(meta.agent)?.displayName ?? KNOWN_AGENT_DISPLAY_NAMES[meta.agent] ?? meta.agent,
+        }
+      : inferAgentFromLogContent(raw.slice(0, 6000), adapters)
+
+    let fallbackStartedAt = meta?.startedAt ?? startedAt ?? firstTs
+    if (!fallbackStartedAt) {
+      try {
+        fallbackStartedAt = statSync(logPath).mtime.toISOString()
+      } catch {
+        fallbackStartedAt = new Date().toISOString()
+      }
+    }
+    const promptText = meta?.prompt
+      || compactPreviewText(summary, 72)
+      || compactPreviewText(error, 72)
+      || `历史委派任务 (${runId.slice(-8)})`
+
+    return {
+      runId,
+      sessionId: meta?.sessionId,
+      agent: inferred.agent,
+      displayName: inferred.displayName,
+      prompt: promptText,
+      cwd: meta?.cwd ?? '.',
+      permissionMode: meta?.permissionMode ?? 'approve',
+      status,
+      startedAt: fallbackStartedAt,
+      finishedAt: finishedAt ?? fallbackStartedAt,
+      summary,
+      error,
+      errorCode,
+      model,
+      localSessionId,
+      bridgeTier,
+      metrics,
+      steps: [],
+      diffs: [],
+      logPath,
+    }
+  } catch {
+    return undefined
+  }
 }

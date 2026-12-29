@@ -31,6 +31,10 @@ export interface LocalAgentAdapter {
     run(input: AdapterRunInput): Promise<AdapterRunOutcome>;
 }
 /**
+ * Shared classifier for authentication/login failures emitted by local CLI / ACP agents.
+ */
+export declare function isAuthErrorText(text?: string): boolean;
+/**
  * Resilient chunked NDJSON / JSONL line parser that handles partial UTF-8 chunks
  * and gracefully passes non-JSON diagnostic lines without throwing.
  */

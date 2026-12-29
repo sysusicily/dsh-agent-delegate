@@ -36,3 +36,7 @@ export function runLogFilePath(profileDir: string, runId: string): string {
 export function settingsFilePath(profileDir: string): string {
   return join(profileDir, 'agent-delegate', 'settings.json')
 }
+
+export function runHistoryFilePath(profileDir: string): string {
+  return join(profileDir, 'agent-delegate', 'runs-history.json')
+}

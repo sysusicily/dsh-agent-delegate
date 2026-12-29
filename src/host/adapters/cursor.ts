@@ -7,7 +7,8 @@ import type {
   RunMetrics,
   UaepToolKind,
 } from '../../shared/protocol.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { buildSanitizedEnv } from '../sandbox.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
 
 const execFileAsync = promisify(execFile)
@@ -83,9 +84,29 @@ export class CursorAdapter implements LocalAgentAdapter {
       }
     }
 
+    const sanitizedEnv = buildSanitizedEnv(this.id, process.env)
+    const hasApiKey = Boolean(sanitizedEnv.CURSOR_API_KEY?.trim())
+
+    // Run `--version` and `status` in parallel so slow Cursor CLI startups don't exceed the 5s probe budget
+    const versionPromise = execFileAsync(executablePath, ['--version'], {
+      signal,
+      encoding: 'utf8',
+      env: sanitizedEnv,
+    })
+    const statusPromise = hasApiKey
+      ? Promise.resolve<string | undefined>(undefined)
+      : execFileAsync(executablePath, ['status'], {
+          signal,
+          timeout: 3000,
+          encoding: 'utf8',
+          env: sanitizedEnv,
+        })
+          .then(res => res.stdout)
+          .catch(() => '')
+
     let version: string | undefined
     try {
-      const { stdout } = await execFileAsync(executablePath, ['--version'], { signal, encoding: 'utf8' })
+      const { stdout } = await versionPromise
       version = stdout.trim().split(/\s+/).pop() || stdout.trim()
     } catch (err) {
       return {
@@ -101,14 +122,24 @@ export class CursorAdapter implements LocalAgentAdapter {
       }
     }
 
-    let authenticated = Boolean(process.env.CURSOR_API_KEY)
+    let authenticated = hasApiKey
     if (!authenticated) {
-      try {
-        const { stdout } = await execFileAsync(executablePath, ['status'], { signal, encoding: 'utf8' })
-        authenticated = /logged in|authenticated|active/i.test(stdout) && !/not logged in/i.test(stdout)
-      } catch {
-        authenticated = false
+      const statusStdout = (await statusPromise) ?? ''
+      let aboutStdout: string | undefined
+      if (/unable to fetch user details/i.test(statusStdout)) {
+        try {
+          const aboutRes = await execFileAsync(executablePath, ['about'], {
+            signal,
+            timeout: 1800,
+            encoding: 'utf8',
+            env: sanitizedEnv,
+          })
+          aboutStdout = aboutRes.stdout
+        } catch {
+          aboutStdout = undefined
+        }
       }
+      authenticated = parseCursorAuthStatus(statusStdout, aboutStdout)
     }
 
     return {
@@ -140,7 +171,7 @@ export class CursorAdapter implements LocalAgentAdapter {
     const child = spawn(bin, args, {
       cwd: input.cwd,
       env: input.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -173,7 +204,7 @@ export class CursorAdapter implements LocalAgentAdapter {
               detail: typeof obj.detail === 'string' ? obj.detail : '',
             })
             try {
-              child.stdin?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
+              ;(child.stdin as NodeJS.WritableStream | null)?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
             } catch {
               // Ignore closed stdin
             }
@@ -276,7 +307,8 @@ export class CursorAdapter implements LocalAgentAdapter {
     }
 
     const stderrText = stderrChunks.join('').trim()
-    if (!errorCode && /not logged in|unauthorized|login/i.test(stderrText)) {
+    const combinedErr = `${errorMsg ?? ''}\n${textParts.join('\n')}\n${stderrText}`
+    if (!errorCode && (isAuthErrorText(combinedErr) || /(?:agent|cursor-agent)\s+login|CURSOR_API_KEY/i.test(combinedErr))) {
       errorCode = 'AUTH_REQUIRED'
     }
 
@@ -291,4 +323,41 @@ export class CursorAdapter implements LocalAgentAdapter {
       metrics,
     }
   }
+}
+
+const ANSI_RE = /\x1B\[[0-9;]*[a-zA-Z]/g
+
+/**
+ * Parse Cursor CLI `status` (and optional `about`) output to determine whether the
+ * account is genuinely authenticated.
+ *
+ * Notably, Cursor CLI prints `✓ Login successful!\nLogged in (unable to fetch user details)`
+ * even when the session is expired/unauthenticated, while `cursor-agent about` reports
+ * `User Email          Not logged in`.
+ */
+export function parseCursorAuthStatus(statusStdout: string, aboutStdout?: string): boolean {
+  const cleanStatus = statusStdout.replace(ANSI_RE, '')
+  if (/not logged in|unauthenticated|authentication required|expired|invalid token/i.test(cleanStatus)) {
+    return false
+  }
+
+  if (aboutStdout !== undefined) {
+    const cleanAbout = aboutStdout.replace(ANSI_RE, '')
+    const emailMatch = cleanAbout.match(/User\s+Email\s*[:：]?\s*([^\r\n]+)/i)
+    if (emailMatch) {
+      const emailVal = emailMatch[1].trim()
+      if (!emailVal || /not logged in|unknown|none|^-$/i.test(emailVal)) {
+        return false
+      }
+      if (emailVal.includes('@')) {
+        return true
+      }
+    }
+  }
+
+  if (/unable to fetch user details/i.test(cleanStatus)) {
+    return false
+  }
+
+  return /logged in|authenticated|active/i.test(cleanStatus)
 }

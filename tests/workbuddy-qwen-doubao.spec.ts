@@ -5,7 +5,15 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DoubaoAdapter } from '../src/host/adapters/doubao.js'
 import { QwenAdapter } from '../src/host/adapters/qwen.js'
-import { WorkBuddyAdapter } from '../src/host/adapters/workbuddy.js'
+import {
+  buildWorkBuddySubprocessEnv,
+  checkWorkBuddyAuthPresence,
+  getWorkBuddyStandaloneAuthFilePath,
+  isWorkBuddyAuthError,
+  WorkBuddyAdapter,
+  type WorkBuddyLaunchSpec,
+} from '../src/host/adapters/workbuddy.js'
+import { launchLocalAgentLogin } from '../src/host/model-config.js'
 import { extractExplicitMentions } from '../src/host/context.js'
 import { LocalAgentManager } from '../src/host/manager.js'
 import { buildSanitizedEnv } from '../src/host/sandbox.js'
@@ -191,5 +199,63 @@ describe('Qwen (千问) and Doubao (豆包) adapters + Chinese @mention routing 
     expect(doubaoEnv.ARK_API_KEY).toBe('sk-doubao')
     expect(doubaoEnv.DOUBAO_PLATFORM).toBe('headless')
     expect(doubaoEnv.DASHSCOPE_API_KEY).toBeUndefined()
+  })
+
+  it('avoids false-positive WorkBuddy auth (including Electron-encrypted desktop info), aligns standalone CLI env & Terminal login, and detects Chinese auth errors', async () => {
+    const desktopSpec: WorkBuddyLaunchSpec = {
+      command: process.execPath,
+      baseArgs: ['/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs'],
+      displayPath: '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs',
+      source: 'desktop-bundle',
+      configDirName: '.workbuddy',
+      desktopAppPath: '/Applications/WorkBuddy.app',
+    }
+    const home = '/Users/demo'
+
+    // Non-auth files AND Electron-encrypted workbuddy-desktop.info MUST NOT count as CLI-logged-in
+    const onlyDesktopAndNonAuthFiles = new Set([
+      join(home, '.workbuddy', 'user-state.json'),
+      join(home, '.workbuddy', 'settings.json'),
+      join(home, '.workbuddy', 'keyblob'),
+      join(home, '.workbuddy', 'auth', 'workbuddy-desktop.info'),
+    ])
+    expect(
+      checkWorkBuddyAuthPresence(desktopSpec, {}, { homeDir: home, pathExists: p => onlyDesktopAndNonAuthFiles.has(p) }),
+    ).toBe(false)
+
+    // Dedicated standalone CLI auth file (dsh-cli.info) MUST count as logged in
+    const standaloneAuthFile = getWorkBuddyStandaloneAuthFilePath(desktopSpec, home)
+    const withStandaloneAuth = new Set([...onlyDesktopAndNonAuthFiles, standaloneAuthFile])
+    expect(
+      checkWorkBuddyAuthPresence(desktopSpec, {}, { homeDir: home, pathExists: p => withStandaloneAuth.has(p) }),
+    ).toBe(true)
+
+    const env = buildWorkBuddySubprocessEnv(desktopSpec, { PATH: '/usr/bin', HOME: home }, { homeDir: home })
+    expect(env.CODEBUDDY_CONFIG_DIR).toBe(join(home, '.workbuddy'))
+    expect(env.WORKBUDDY_CONFIG_DIR).toBe(join(home, '.workbuddy'))
+    expect(env.CODEBUDDY_AUTH_FILE_PATH).toBe(standaloneAuthFile)
+
+    // launchLocalAgentLogin for desktop-bundle opens Terminal (not WorkBuddy.app) so user can run /login
+    const execCalls: { cmd: string; args: string[] }[] = []
+    const bundlePath = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs'
+    const loginRes = await launchLocalAgentLogin('workbuddy', {
+      platform: 'darwin',
+      which: async () => undefined,
+      pathExists: p => p === bundlePath || p === '/Applications/WorkBuddy.app',
+      execFileFn: async (cmd, args) => {
+        execCalls.push({ cmd, args })
+      },
+    })
+    expect(loginRes.ok).toBe(true)
+    expect(loginRes.target).toBe('terminal')
+    expect(loginRes.command).toContain('OAuth')
+    expect(execCalls[0]?.cmd).toBe('open')
+    expect(execCalls[0]?.args[0]).toBe('-a')
+    expect(execCalls[0]?.args[1]).toBe('Terminal')
+
+    // Chinese & English auth errors map to AUTH_REQUIRED
+    expect(isWorkBuddyAuthError('需要身份验证，请使用 /login 命令登录账号')).toBe(true)
+    expect(isWorkBuddyAuthError('Authentication required. Please use /login command to sign in to your account')).toBe(true)
+    expect(isWorkBuddyAuthError('SyntaxError: unexpected token')).toBe(false)
   })
 })

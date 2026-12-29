@@ -1,4 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type {
   AgentCapabilities,
@@ -6,8 +9,9 @@ import type {
   LocalAgentId,
   LocalAgentProbeStatus,
 } from '../../shared/protocol.js'
+import { buildSanitizedEnv } from '../sandbox.js'
 import { runViaAcp } from './acp-client.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
 
 const execFileAsync = promisify(execFile)
@@ -21,13 +25,37 @@ function expandTemplateArgs(
   )
 }
 
+export function normalizeCliVersion(raw: string): string | undefined {
+  const firstLine = raw.trim().split(/\r?\n/)[0]?.trim()
+  if (!firstLine) return undefined
+  const semver = firstLine.match(/\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/)
+  if (semver) return semver[1]
+  return firstLine.replace(/^v(?=\d)/i, '').slice(0, 40)
+}
+
+function appendModelFlagIfNeeded(
+  templateArgs: readonly string[],
+  expandedArgs: string[],
+  model?: string,
+): string[] {
+  if (!model || !model.trim()) return expandedArgs
+  const templateUsesModel = templateArgs.some(a => a.includes('{{model}}'))
+  const alreadyHasModelFlag = expandedArgs.some(a => a === '--model' || a === '-m' || a.startsWith('--model='))
+  if (templateUsesModel || alreadyHasModelFlag) return expandedArgs
+  return [...expandedArgs, '--model', model.trim()]
+}
+
 export class CustomCliAdapter implements LocalAgentAdapter {
   readonly id: LocalAgentId
   readonly displayName: string
   readonly capabilities: AgentCapabilities
 
-  constructor(private readonly config: CustomAgentConfig) {
-    this.id = (config.id.startsWith('custom:') ? config.id : `custom:${config.id}`) as LocalAgentId
+  constructor(private readonly config: CustomAgentConfig, options?: { builtin?: boolean }) {
+    this.id = (
+      options?.builtin
+        ? config.id
+        : (config.id.startsWith('custom:') ? config.id : `custom:${config.id}`)
+    ) as LocalAgentId
     this.displayName = config.displayName
     this.capabilities = {
       streaming: true,
@@ -58,7 +86,7 @@ export class CustomCliAdapter implements LocalAgentAdapter {
     const probeArgs = this.config.probeArgs ?? ['--version']
     try {
       const { stdout } = await execFileAsync(executablePath, probeArgs, { signal, encoding: 'utf8' })
-      version = stdout.trim().split(/\r?\n/)[0]?.slice(0, 48)
+      version = normalizeCliVersion(stdout)
     } catch (err) {
       return {
         id: this.id,
@@ -73,15 +101,30 @@ export class CustomCliAdapter implements LocalAgentAdapter {
       }
     }
 
+    const sanitizedEnv = buildSanitizedEnv(this.id, process.env, [], this.config.envPrefixes ?? [])
+    let effectiveBridgeTier: LocalAgentProbeStatus['bridgeTier'] =
+      this.config.protocol === 'acp' ? 'managed-acp' : 'native-fallback'
+
+    // Detect legacy Gemini CLI builds (e.g. v0.1.x) that do not support `--experimental-acp`
+    const usesExperimentalAcpFlag = (this.config.args ?? []).includes('--experimental-acp')
+    if (this.config.protocol === 'acp' && this.bareId() === 'gemini' && usesExperimentalAcpFlag) {
+      const supportsAcp = await this.checkGeminiAcpSupport(executablePath, sanitizedEnv, signal)
+      if (!supportsAcp) {
+        effectiveBridgeTier = 'native-fallback'
+      }
+    }
+
+    const authCheck = await checkPresetAuth(this.bareId(), executablePath, sanitizedEnv, signal)
     return {
       id: this.id,
       displayName: this.displayName,
-      state: 'ready',
+      state: authCheck.authenticated ? 'ready' : 'needs-auth',
       executablePath,
       version,
       defaultModel: this.config.defaultModel,
-      bridgeTier: this.config.protocol === 'acp' ? 'managed-acp' : 'native-fallback',
+      bridgeTier: effectiveBridgeTier,
       capabilities: this.capabilities,
+      diagnostic: authCheck.diagnostic,
       installHint: this.config.installHint,
       loginHint: this.config.loginHint,
       probedAt: new Date().toISOString(),
@@ -89,15 +132,58 @@ export class CustomCliAdapter implements LocalAgentAdapter {
     }
   }
 
+  private bareId(): string {
+    return this.id.startsWith('custom:') ? this.id.slice('custom:'.length) : this.id
+  }
+
+  private geminiAcpSupportCache = new Map<string, boolean>()
+
+  private async checkGeminiAcpSupport(
+    executablePath: string,
+    env: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const cached = this.geminiAcpSupportCache.get(executablePath)
+    if (cached !== undefined) return cached
+    try {
+      const { stdout, stderr } = await execFileAsync(executablePath, ['--help'], {
+        signal,
+        timeout: 2500,
+        encoding: 'utf8',
+        env,
+      })
+      const supported = /--experimental-acp|--acp\b/.test(`${stdout}\n${stderr}`)
+      this.geminiAcpSupportCache.set(executablePath, supported)
+      return supported
+    } catch {
+      return true
+    }
+  }
+
   async run(input: AdapterRunInput): Promise<AdapterRunOutcome> {
     if (this.config.protocol === 'acp') {
-      const args = expandTemplateArgs(this.config.args ?? [], {
+      // Legacy Gemini CLI builds without `--experimental-acp` run cleanly in `-p` headless mode
+      const usesExperimentalAcpFlag = (this.config.args ?? []).includes('--experimental-acp')
+      if (this.bareId() === 'gemini' && usesExperimentalAcpFlag) {
+        const bin = (await whichBinary(this.config.command, input.signal)) ?? this.config.command
+        const supportsAcp = await this.checkGeminiAcpSupport(bin, input.env, input.signal)
+        if (!supportsAcp) {
+          const fallbackArgs: string[] = ['-p', input.prompt]
+          if (input.permissionMode === 'auto') fallbackArgs.push('-y')
+          if (input.model?.trim()) fallbackArgs.push('-m', input.model.trim())
+          return this.runSpawnedPlainOrNdjson(bin, fallbackArgs, 'plain-text', input)
+        }
+      }
+
+      const template = this.config.args ?? []
+      const expanded = expandTemplateArgs(template, {
         prompt: input.prompt,
         cwd: input.cwd,
         model: input.model,
         permissionMode: input.permissionMode,
         sessionId: input.resumeSessionId,
       })
+      const args = appendModelFlagIfNeeded(template, expanded, input.model)
       return runViaAcp(
         { command: this.config.command, args, bridgeTier: 'managed-acp' },
         input,
@@ -109,15 +195,29 @@ export class CustomCliAdapter implements LocalAgentAdapter {
         ? this.config.resumeArgs
         : (this.config.args ?? ['{{prompt}}'])
 
-    const args = expandTemplateArgs(template, {
+    const expanded = expandTemplateArgs(template, {
       prompt: input.prompt,
       cwd: input.cwd,
       model: input.model,
       permissionMode: input.permissionMode,
       sessionId: input.resumeSessionId,
     })
+    const args = appendModelFlagIfNeeded(template, expanded, input.model)
+    return this.runSpawnedPlainOrNdjson(
+      this.config.command,
+      args,
+      this.config.protocol === 'plain-text' ? 'plain-text' : 'ndjson',
+      input,
+    )
+  }
 
-    const child = spawn(this.config.command, args, {
+  private async runSpawnedPlainOrNdjson(
+    command: string,
+    args: string[],
+    mode: 'plain-text' | 'ndjson',
+    input: AdapterRunInput,
+  ): Promise<AdapterRunOutcome> {
+    const child = spawn(command, args, {
       cwd: input.cwd,
       env: input.env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -140,7 +240,7 @@ export class CustomCliAdapter implements LocalAgentAdapter {
     }
     input.signal.addEventListener('abort', onAbort, { once: true })
 
-    if (this.config.protocol === 'plain-text') {
+    if (mode === 'plain-text') {
       let lineBuf = ''
       child.stdout?.on('data', (chunk: Buffer) => {
         lineBuf += chunk.toString('utf8')
@@ -241,11 +341,102 @@ export class CustomCliAdapter implements LocalAgentAdapter {
     }
 
     const ok = exitResult.code === 0
+    const stderrText = stderrChunks.join('').trim()
+    const summaryText = textParts.join('\n').trim()
+    const isAuthFailure = !ok && isAuthErrorText(`${stderrText}\n${summaryText}`)
     return {
       status: ok ? 'completed' : 'failed',
-      summary: textParts.join('\n').trim(),
-      error: ok ? undefined : (stderrChunks.join('').trim() || `Custom CLI exited with code ${exitResult.code ?? exitResult.signal}`),
+      summary: summaryText,
+      error: ok ? undefined : (stderrText || `Custom CLI exited with code ${exitResult.code ?? exitResult.signal}`),
+      errorCode: isAuthFailure ? 'AUTH_REQUIRED' : undefined,
       localSessionId: capturedSessionId,
     }
   }
+}
+
+export async function checkPresetAuth(
+  bareId: string,
+  executablePath: string,
+  env: Record<string, string | undefined>,
+  signal: AbortSignal,
+  options?: {
+    homeDir?: string
+    pathExists?: (p: string) => boolean
+    execFileFn?: (cmd: string, args: string[], opts: { signal?: AbortSignal; encoding: 'utf8'; env?: Record<string, string | undefined> }) => Promise<{ stdout: string; stderr: string }>
+  },
+): Promise<{ authenticated: boolean; diagnostic?: string }> {
+  const home = options?.homeDir ?? homedir()
+  const fileExists = options?.pathExists ?? existsSync
+  const runCmd = options?.execFileFn ?? ((cmd, args, opts) => execFileAsync(cmd, args, opts))
+
+  if (bareId === 'opencode') {
+    if (
+      env.OPENCODE_API_KEY?.trim()
+      || env.OPENAI_API_KEY?.trim()
+      || env.ANTHROPIC_API_KEY?.trim()
+      || env.GEMINI_API_KEY?.trim()
+    ) {
+      return { authenticated: true }
+    }
+    try {
+      const { stdout, stderr } = await runCmd(executablePath, ['auth', 'list'], {
+        signal,
+        encoding: 'utf8',
+        env,
+      })
+      const combined = `${stdout}\n${stderr}`.trim()
+      if (!combined || /no authenticated integrations|no credentials|not logged in/i.test(combined)) {
+        return {
+          authenticated: false,
+          diagnostic: '未检测到 OpenCode 登录凭证，请先执行 `opencode auth login`',
+        }
+      }
+      return { authenticated: true }
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string }
+      const combined = `${e?.stdout ?? ''}\n${e?.stderr ?? ''}`
+      if (/no authenticated integrations|not logged in|unauthenticated/i.test(combined)) {
+        return {
+          authenticated: false,
+          diagnostic: '未检测到 OpenCode 登录凭证，请先执行 `opencode auth login`',
+        }
+      }
+      return { authenticated: true }
+    }
+  }
+
+  if (bareId === 'gemini') {
+    if (
+      env.GEMINI_API_KEY?.trim()
+      || env.GOOGLE_API_KEY?.trim()
+      || env.GOOGLE_APPLICATION_CREDENTIALS?.trim()
+      || fileExists(join(home, '.gemini', '.env'))
+      || fileExists(join(home, '.gemini', 'oauth_creds.json'))
+    ) {
+      return { authenticated: true }
+    }
+    return {
+      authenticated: false,
+      diagnostic: '未检测到 Gemini CLI 登录凭证，请先运行 `gemini` 登录或配置 GEMINI_API_KEY',
+    }
+  }
+
+  if (bareId === 'aider') {
+    if (
+      env.AIDER_API_KEY?.trim()
+      || env.OPENAI_API_KEY?.trim()
+      || env.ANTHROPIC_API_KEY?.trim()
+      || env.GEMINI_API_KEY?.trim()
+      || env.OPENROUTER_API_KEY?.trim()
+      || fileExists(join(home, '.aider.conf.yml'))
+    ) {
+      return { authenticated: true }
+    }
+    return {
+      authenticated: false,
+      diagnostic: '未检测到 Aider 模型 API Key，请先配置 OPENAI_API_KEY / ANTHROPIC_API_KEY 或 ~/.aider.conf.yml',
+    }
+  }
+
+  return { authenticated: true }
 }

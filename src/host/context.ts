@@ -19,15 +19,23 @@ interface ContextMessage {
   }
 }
 
+interface PreStepMessageLike {
+  role?: unknown
+  content?: unknown
+  metadata?: unknown
+  source?: { kind?: unknown }
+}
+
 export interface PreStepPayload {
   agent?: { session?: { id?: string } }
-  messages?: readonly { role?: unknown; content?: unknown; metadata?: unknown }[]
+  messages?: readonly PreStepMessageLike[]
   step?: number
+  turn?: number
   signal?: { aborted?: boolean }
 }
 
 export interface StepDecision {
-  kind?: 'reject'
+  kind?: 'reject' | 'enter' | string
   messages: ContextMessage[]
 }
 
@@ -37,7 +45,7 @@ export type StepListener = (
 ) => Promise<StepDecision>
 
 interface EventContext {
-  on(name: string, listener: StepListener): unknown
+  on(name: string, listener: StepListener, options?: { prepend?: boolean }): unknown
 }
 
 const MENTION_ALIAS_MAP: Readonly<Record<string, LocalAgentId>> = {
@@ -58,13 +66,16 @@ const MENTION_ALIAS_MAP: Readonly<Record<string, LocalAgentId>> = {
   doubao: 'doubao',
   db: 'doubao',
   '豆包': 'doubao',
+  gemini: 'gemini',
+  opencode: 'opencode',
+  aider: 'aider',
 }
 
 /**
- * Parse explicit `@mention` targets from user text.
- * Matches `@token` ONLY at start-of-string or immediately after whitespace so
- * email addresses like `user@example.com` are NEVER matched.
- * Supports ASCII and Unicode (Chinese) aliases such as `@千问` and `@豆包`.
+ * Parse explicit `$mention` or `@mention` targets from user text.
+ * Matches `$token` / `@token` ONLY at start-of-string or immediately after whitespace so
+ * email addresses (`user@example.com`) and currency amounts (`$100`) are NEVER matched.
+ * Supports ASCII and Unicode (Chinese) aliases such as `$千问` / `@千问` and `$豆包` / `@豆包`.
  */
 export function extractExplicitMentions(
   text: string,
@@ -72,13 +83,15 @@ export function extractExplicitMentions(
 ): LocalAgentId[] {
   const found: LocalAgentId[] = []
   const seen = new Set<string>()
-  const re = /(?:^|\s)@([\p{L}\p{N}_:-]+)/giu
+  const re = /(?:^|\s)[@$¥￥]([\p{L}\p{N}_:-]+)/giu
   let match: RegExpExecArray | null
   while ((match = re.exec(text)) !== null) {
     const raw = match[1].toLowerCase()
-    const mapped = MENTION_ALIAS_MAP[raw]
+    const aliasTarget = MENTION_ALIAS_MAP[raw]
+    const mapped = (aliasTarget && knownAgentIds.has(aliasTarget) ? aliasTarget : undefined)
       ?? (knownAgentIds.has(raw) ? (raw as LocalAgentId) : undefined)
       ?? (knownAgentIds.has(`custom:${raw}`) ? (`custom:${raw}` as LocalAgentId) : undefined)
+      ?? aliasTarget
     if (mapped && !seen.has(mapped)) {
       seen.add(mapped)
       found.push(mapped)
@@ -88,12 +101,14 @@ export function extractExplicitMentions(
 }
 
 function latestUserTurn(
-  messages: readonly { role?: unknown; content?: unknown; metadata?: unknown }[] | undefined,
+  messages: readonly PreStepMessageLike[] | undefined,
 ): { text: string; metadata?: ExplicitDelegationMetadata } | undefined {
   if (!messages) return undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (!msg || (msg.role !== undefined && msg.role !== 'user')) continue
+    // Skip host/plugin injected context snapshots (runtime-context, time-context, skill-catalog, etc.)
+    if (msg.source && typeof msg.source.kind === 'string' && msg.source.kind !== 'user') continue
 
     let text = ''
     if (typeof msg.content === 'string') {
@@ -127,6 +142,7 @@ export interface ExplicitRouteResolution {
   cwd?: string
   permissionMode?: ExplicitDelegationMetadata['permissionMode']
   resumeSession?: boolean
+  model?: string
 }
 
 /**
@@ -151,6 +167,7 @@ export function resolveExplicitRoute(
       cwd: effectiveMeta.cwd,
       permissionMode: effectiveMeta.permissionMode,
       resumeSession: effectiveMeta.resumeSession,
+      model: effectiveMeta.model,
     }
   }
   if (effectiveMeta.lockedAgent && knownAgentIds.has(effectiveMeta.lockedAgent)) {
@@ -160,6 +177,7 @@ export function resolveExplicitRoute(
       cwd: effectiveMeta.cwd,
       permissionMode: effectiveMeta.permissionMode,
       resumeSession: effectiveMeta.resumeSession,
+      model: effectiveMeta.model,
     }
   }
   return { targets: [], source: 'none' }
@@ -167,14 +185,19 @@ export function resolveExplicitRoute(
 
 function buildDelegationDirective(route: ExplicitRouteResolution): string {
   const lines = [
+    '<system-reminder>',
     DELEGATION_CONTEXT_MARKER,
     route.targets.length > 1
-      ? `The user explicitly delegated this turn to multiple local agents (${route.targets.join(', ')}). Invoke \`${LOCAL_AGENT_TOOL_NAME}\` in parallel—once for each target agent—with the relevant portion of the user's task, then synthesize their results.`
-      : `The user explicitly delegated this turn to local agent \`${route.targets[0]}\` (source: ${route.source}). You MUST invoke \`${LOCAL_AGENT_TOOL_NAME}\` with \`agent: "${route.targets[0]}"\` to execute the task, then summarize the outcome for the user.`,
+      ? `The user explicitly delegated this turn to multiple local third-party agents (${route.targets.join(', ')}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` in parallel—once for each target agent—as your FIRST action with the user's complete task, then compare their outputs side-by-side (highlighting shared agreements, key divergences, overlapping file edits, and a recommended synthesis).`
+      : `The user explicitly delegated this turn to local third-party agent \`${route.targets[0]}\` (source: ${route.source}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` with \`agent: "${route.targets[0]}"\` as your FIRST action instead of handling the task directly with other tools. Pass the user's complete request (preserving all document references, file paths, and instructions) in \`prompt\`. Do NOT answer directly or call alternative tools before delegating to \`${route.targets[0]}\`. After \`${LOCAL_AGENT_TOOL_NAME}\` completes, concisely report the delegated agent's outcome to the user.`,
   ]
   if (route.cwd) lines.push(`Use \`cwd: "${route.cwd}"\`.`)
   if (route.permissionMode) lines.push(`Use \`permissionMode: "${route.permissionMode}"\`.`)
   if (typeof route.resumeSession === 'boolean') lines.push(`Use \`resumeSession: ${route.resumeSession}\`.`)
+  if (route.model && route.model.trim() && route.model.trim().toLowerCase() !== 'auto') {
+    lines.push(`Use \`model: "${route.model.trim()}"\`.`)
+  }
+  lines.push('</system-reminder>')
   return lines.join('\n')
 }
 
@@ -210,11 +233,18 @@ export function installDelegationContext(
 
   const listener: StepListener = async (payload, next) => {
     const decision = await next()
-    if (decision.kind === 'reject') return decision
-    // Only inject on the initial step of a turn (step 0 or undefined) to avoid repeating after tool_result
-    if (typeof payload.step === 'number' && payload.step > 0) return decision
+    if (decision.kind === 'reject' || payload.signal?.aborted) return decision
 
-    const turn = latestUserTurn(payload.messages)
+    // Avoid duplicate injection within the same pre-step decision
+    if (decision.messages.some(m => m.source?.kind === DELEGATION_CONTEXT_KIND)) {
+      return decision
+    }
+
+    // In DSH, `step` is 1-indexed (`step: 1` for the first step of a turn, incrementing across turns).
+    // `decision.messages` / `payload.messages` carry newly claimed direct user messages (`source.kind === 'user'`)
+    // only on steps where a new user turn or steering message arrived (and are empty of direct user messages on
+    // subsequent tool-result loop steps).
+    const turn = latestUserTurn(decision.messages) ?? latestUserTurn(payload.messages)
     if (!turn) return decision
 
     const sessionId = payload.agent?.session?.id
@@ -233,6 +263,6 @@ export function installDelegationContext(
     }
   }
 
-  const off = events.on('agent/pre-step', listener)
+  const off = events.on('agent/pre-step', listener, { prepend: true })
   return typeof off === 'function' ? (off as () => void) : undefined
 }

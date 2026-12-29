@@ -8,6 +8,7 @@ export interface DelegateBarSubmitPayload {
     cwd: string;
     permissionMode: PermissionMode;
     resumeSession: boolean;
+    model?: string;
 }
 export interface DelegateBarProps {
     agents: LocalAgentProbeStatus[];
@@ -22,14 +23,16 @@ export interface DelegateBarProps {
     resumeSession: boolean;
     onChangeResumeSession: (resume: boolean) => void;
     resumeSessionId?: string;
+    model?: string;
+    onChangeModel?: (model: string | undefined) => void;
     onSubmit?: (payload: DelegateBarSubmitPayload) => void;
     visibleLimit?: number;
     t?: Translator;
 }
 export declare function isForbiddenCwdUi(path: string): boolean;
 /**
- * Detect an active `@query` trigger at the end of `text` ONLY when `@` is at
- * start-of-string or immediately preceded by whitespace (never mid-email like `a@b.com`).
+ * Detect an active `@query` or `$query` trigger at the end of `text` ONLY when `@`/`$` is at
+ * start-of-string or immediately preceded by whitespace (never mid-email like `a@b.com` or `$100`).
  */
 export declare function detectAtTrigger(text: string): {
     query: string;

@@ -2,7 +2,7 @@
  * Cross-runtime protocol contracts shared between Host (`src/host/`) and Shell (`src/shell/`).
  * Shell modules MUST import shared types exclusively from here and NEVER import `src/host/`.
  */
-export type BuiltinLocalAgentId = 'workbuddy' | 'claude' | 'codex' | 'cursor' | 'antigravity' | 'qwen' | 'doubao';
+export type BuiltinLocalAgentId = 'workbuddy' | 'claude' | 'codex' | 'cursor' | 'antigravity' | 'qwen' | 'doubao' | 'gemini' | 'opencode' | 'aider';
 export type LocalAgentId = BuiltinLocalAgentId | 'custom' | `custom:${string}`;
 export type PermissionMode = 'readonly' | 'approve' | 'auto';
 export type AgentHealthState = 'ready' | 'needs-auth' | 'not-installed' | 'unavailable';
@@ -35,6 +35,41 @@ export interface AgentCapabilities {
     approvalBridge: boolean;
     readonlySandbox: boolean;
 }
+export type AgentInstallMode = 'direct' | 'agent-chat';
+export interface AgentInstallResult {
+    agentId: LocalAgentId;
+    ok: boolean;
+    mode: AgentInstallMode;
+    command?: string;
+    output?: string;
+    error?: string;
+    /** When true, the UI should hand off installation to a DSH Agent chat task. */
+    fallbackToAgent?: boolean;
+    durationMs: number;
+}
+export interface AgentQuotaWindow {
+    /** Short human-readable window title (e.g., "5h 窗口", "7 天窗口", "今日额度", "30 天消耗"). */
+    label: string;
+    /** Percentage of quota already consumed (0–100) when a bounded cap is known. */
+    usedPercent?: number;
+    /** Percentage of quota remaining (0–100) when a bounded cap is known. */
+    remainingPercent?: number;
+    /** Concise formatted readout (e.g., "剩余 82%", "12 / 1,000 次", "12.4k tokens · $0.08"). */
+    valueText: string;
+    /** Optional reset timestamp or formatted reset hint (e.g., "14:30 重置"). */
+    resetsAt?: string;
+    tone?: 'ok' | 'warn' | 'danger' | 'neutral';
+}
+export interface AgentQuotaInfo {
+    /** Subscription or billing mode badge (e.g., "Pro", "Google OAuth", "API Key 按量"). */
+    planLabel?: string;
+    /** Primary quota / usage windows to display prominently on the card. */
+    windows: AgentQuotaWindow[];
+    source: 'native-quota' | 'native-stats' | 'session-tracked';
+    /** Optional CLI slash command for viewing full billing details natively (e.g., "/usage"). */
+    checkHint?: string;
+    updatedAt: string;
+}
 export interface LocalAgentProbeStatus {
     id: LocalAgentId;
     displayName: string;
@@ -42,9 +77,16 @@ export interface LocalAgentProbeStatus {
     executablePath?: string;
     version?: string;
     defaultModel?: string;
+    /** User-configured default model override from plugin settings (undefined = follow agent local default). */
+    configuredModel?: string;
+    /** Merged candidate model IDs available for quick selection in the UI. */
+    availableModels?: string[];
+    /** Optional friendly quota / usage snapshot when available for this CLI. */
+    quota?: AgentQuotaInfo;
     bridgeTier: BridgeTier;
     bridgePackage?: string;
     bridgeInstallable?: boolean;
+    installMode?: AgentInstallMode;
     capabilities: AgentCapabilities;
     installHint?: string;
     loginHint?: string;
@@ -217,6 +259,8 @@ export interface CustomAgentConfig {
     defaultModel?: string;
     installHint?: string;
     loginHint?: string;
+    /** Optional allowlisted environment variable prefixes for this custom agent. */
+    envPrefixes?: string[];
 }
 export interface LocalAgentSettings {
     defaultPermissionMode: PermissionMode;
@@ -226,6 +270,10 @@ export interface LocalAgentSettings {
     autoInstallBridges: boolean;
     enableWorktreeIsolation: boolean;
     customAgents: CustomAgentConfig[];
+    /** Optional per-agent default model override (agentId -> model string; omit or 'auto' for local default). */
+    agentModels?: Record<string, string>;
+    /** Optional user-defined candidate model lists per agent (agentId -> model IDs). */
+    agentModelPresets?: Record<string, string[]>;
 }
 export declare const DEFAULT_LOCAL_AGENT_SETTINGS: LocalAgentSettings;
 export interface DelegateToolArgs {
@@ -242,6 +290,7 @@ export interface ExplicitDelegationMetadata {
     cwd?: string;
     permissionMode?: PermissionMode;
     resumeSession?: boolean;
+    model?: string;
 }
 export declare const LOCAL_AGENT_TOOL_NAME: "delegate_local_agent";
 export declare const MAX_EVENT_PREVIEW_BYTES: number;

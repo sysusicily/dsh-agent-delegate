@@ -20,4 +20,13 @@ export declare class CursorAdapter implements LocalAgentAdapter {
     probe(signal: AbortSignal): Promise<LocalAgentProbeStatus>;
     run(input: AdapterRunInput): Promise<AdapterRunOutcome>;
 }
+/**
+ * Parse Cursor CLI `status` (and optional `about`) output to determine whether the
+ * account is genuinely authenticated.
+ *
+ * Notably, Cursor CLI prints `✓ Login successful!\nLogged in (unable to fetch user details)`
+ * even when the session is expired/unauthenticated, while `cursor-agent about` reports
+ * `User Email          Not logged in`.
+ */
+export declare function parseCursorAuthStatus(statusStdout: string, aboutStdout?: string): boolean;
 //# sourceMappingURL=cursor.d.ts.map

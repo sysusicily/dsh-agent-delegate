@@ -27,4 +27,9 @@ export declare class QwenAdapter implements LocalAgentAdapter {
     run(input: AdapterRunInput): Promise<AdapterRunOutcome>;
     private runStreamJson;
 }
+export declare function checkQwenAuthPresence(env?: Record<string, string | undefined>, options?: {
+    homeDir?: string;
+    pathExists?: (p: string) => boolean;
+    readJson?: (p: string) => unknown;
+}): boolean;
 //# sourceMappingURL=qwen.d.ts.map

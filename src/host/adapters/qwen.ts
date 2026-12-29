@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -10,8 +10,9 @@ import type {
   RunMetrics,
   UaepToolKind,
 } from '../../shared/protocol.js'
+import { buildSanitizedEnv } from '../sandbox.js'
 import { runViaAcp } from './acp-client.js'
-import { killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
+import { isAuthErrorText, killProcessTree, NdjsonLineParser, type AdapterRunInput, type AdapterRunOutcome, type LocalAgentAdapter } from './base.js'
 import { whichBinary } from './claude.js'
 
 const execFileAsync = promisify(execFile)
@@ -117,7 +118,7 @@ export class QwenAdapter implements LocalAgentAdapter {
       }
     }
 
-    const authenticated = checkQwenAuthPresence()
+    const authenticated = checkQwenAuthPresence(buildSanitizedEnv(this.id, process.env))
     return {
       id: this.id,
       displayName: this.displayName,
@@ -127,6 +128,7 @@ export class QwenAdapter implements LocalAgentAdapter {
       defaultModel: 'qwen3-coder-plus',
       bridgeTier: this.preferNative ? 'native-fallback' : 'bundled-acp',
       capabilities: this.capabilities,
+      diagnostic: authenticated ? undefined : '未检测到 Qwen 登录凭证（请先在终端运行 qwen 登录或配置 DASHSCOPE_API_KEY）',
       installHint: 'npm install -g @qwen-code/qwen-code',
       loginHint: 'qwen (or export DASHSCOPE_API_KEY)',
       probedAt: new Date().toISOString(),
@@ -152,6 +154,9 @@ export class QwenAdapter implements LocalAgentAdapter {
         { command: bin, args: acpArgs, bridgeTier: 'bundled-acp' },
         input,
       )
+      if (acpRes.status === 'failed' && !acpRes.localSessionId && (acpRes.errorCode === 'AUTH_REQUIRED' || isAuthErrorText(acpRes.error))) {
+        return { ...acpRes, errorCode: 'AUTH_REQUIRED' }
+      }
       if (acpRes.status === 'completed' || acpRes.status === 'aborted' || acpRes.localSessionId) {
         return acpRes
       }
@@ -171,7 +176,7 @@ export class QwenAdapter implements LocalAgentAdapter {
     const child = spawn(bin, args, {
       cwd: input.cwd,
       env: input.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
 
@@ -210,7 +215,7 @@ export class QwenAdapter implements LocalAgentAdapter {
               detail: typeof obj.detail === 'string' ? obj.detail : '',
             })
             try {
-              child.stdin?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
+              ;(child.stdin as NodeJS.WritableStream | null)?.write(`${JSON.stringify({ type: 'permission_response', id: obj.id, decision: decision.decision, reason: decision.reason })}\n`)
             } catch {
               // Ignore closed stdin
             }
@@ -283,7 +288,16 @@ export class QwenAdapter implements LocalAgentAdapter {
             if (typeof obj.session_id === 'string') localSessionId = obj.session_id
             if (typeof obj.result === 'string') finalSummary = obj.result
             if (obj.is_error === true) {
-              errorMsg = typeof obj.error === 'string' ? obj.error : 'Qwen execution error'
+              const rawErr = obj.error
+              if (typeof rawErr === 'string') {
+                errorMsg = rawErr
+              } else if (rawErr && typeof rawErr === 'object') {
+                const errObj = rawErr as { message?: unknown; code?: unknown }
+                errorMsg = typeof errObj.message === 'string' ? errObj.message : 'Qwen execution error'
+                if (typeof errObj.code === 'string') errorCode = errObj.code
+              } else {
+                errorMsg = 'Qwen execution error'
+              }
               if (typeof obj.error_code === 'string') errorCode = obj.error_code
             }
           }
@@ -333,7 +347,8 @@ export class QwenAdapter implements LocalAgentAdapter {
     }
 
     const stderrText = stderrChunks.join('').trim()
-    if (!errorCode && /not logged in|unauthorized|api key|auth/i.test(stderrText)) {
+    const combinedErr = `${errorMsg ?? ''}\n${stderrText}`
+    if (!errorCode && isAuthErrorText(combinedErr)) {
       errorCode = 'AUTH_REQUIRED'
     }
 
@@ -350,11 +365,41 @@ export class QwenAdapter implements LocalAgentAdapter {
   }
 }
 
-function checkQwenAuthPresence(): boolean {
-  if (process.env.DASHSCOPE_API_KEY || process.env.QWEN_API_KEY) return true
-  const home = homedir()
-  return (
-    existsSync(join(home, '.qwen', 'oauth_creds.json'))
-    || existsSync(join(home, '.qwen', 'settings.json'))
-  )
+export function checkQwenAuthPresence(
+  env: Record<string, string | undefined> = process.env,
+  options?: {
+    homeDir?: string
+    pathExists?: (p: string) => boolean
+    readJson?: (p: string) => unknown
+  },
+): boolean {
+  if (env.DASHSCOPE_API_KEY?.trim() || env.QWEN_API_KEY?.trim()) return true
+  const home = options?.homeDir ?? homedir()
+  const fileExists = options?.pathExists ?? existsSync
+  if (fileExists(join(home, '.qwen', 'oauth_creds.json'))) {
+    return true
+  }
+  const settingsPath = join(home, '.qwen', 'settings.json')
+  if (!fileExists(settingsPath)) return false
+  try {
+    const parsed = options?.readJson
+      ? options.readJson(settingsPath)
+      : (JSON.parse(readFileSync(settingsPath, 'utf8')) as unknown)
+    if (!parsed || typeof parsed !== 'object') return false
+    const obj = parsed as Record<string, unknown>
+    // Only structural auth selection keys (never read or expose secret values)
+    const security = obj.security as { auth?: { selectedType?: unknown } } | undefined
+    if (typeof security?.auth?.selectedType === 'string' && security.auth.selectedType.trim().length > 0) {
+      return true
+    }
+    if (typeof obj.authType === 'string' && obj.authType.trim().length > 0) {
+      return true
+    }
+    if (obj.modelProviders && typeof obj.modelProviders === 'object' && Object.keys(obj.modelProviders as object).length > 0) {
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
 }
