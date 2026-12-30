@@ -31,8 +31,10 @@ export interface DelegateBarProps {
 }
 export declare function isForbiddenCwdUi(path: string): boolean;
 /**
- * Detect an active `@query` or `$query` trigger at the end of `text` ONLY when `@`/`$` is at
- * start-of-string or immediately preceded by whitespace (never mid-email like `a@b.com` or `$100`).
+ * Detect an active `@query`, `$query`, `¥query`, or `￥query` trigger at the end of `text`:
+ * - `@` requires start-of-string or preceding whitespace (never mid-email like `a@b.com`).
+ * - `$`/`¥`/`￥` allows start-of-string, whitespace, punctuation, or CJK (e.g. `写前端，¥codex`),
+ *   while rejecting mid-ASCII-word (`foo$claude`, `foo¥claude`), repeated symbols (`$$`), and currency (`$100`, `¥100`).
  */
 export declare function detectAtTrigger(text: string): {
     query: string;

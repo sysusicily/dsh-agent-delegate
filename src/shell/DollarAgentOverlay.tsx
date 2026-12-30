@@ -4,6 +4,7 @@ import {
   getAgentBrandToken,
   type LocalAgentProbeStatus,
 } from '../shared/protocol.js'
+import { registerDynamicAgentMeta } from './AgentMentionChip.js'
 import { defaultTranslator, type Translator } from './i18n.js'
 import type { AgentDelegateApi } from './remote.js'
 
@@ -27,17 +28,20 @@ const AGENT_SEARCH_ALIASES: Readonly<Record<string, readonly string[]>> = {
 }
 
 /**
- * Detect an active `$query` / `¥query` / `￥query` trigger at the end of `text` ONLY when
- * the trigger character is at start-of-string or immediately preceded by whitespace, and
- * ignore numeric currency expressions like `$100` or `¥100`.
+ * Detect an active `$query` / `¥query` / `￥query` trigger at the end of `text`.
+ * Allows triggering at start-of-string, after whitespace, punctuation, CJK characters,
+ * or opaque chip placeholders (`\uFFFC`) so users can invoke `$` / `¥` multiple times
+ * in one prompt (e.g. `$claude 写前端，¥codex 写后端`).
+ * Rejects mid-ASCII-identifier usage (`foo$claude`, `foo¥claude`), repeated symbols
+ * (`$$`, `¥¥`), and numeric currency expressions (`$100`, `¥100`, `￥99`).
  */
 export function detectDollarTrigger(text: string): { query: string; startIndex: number; triggerChar: string } | null {
-  const match = /(?:^|\s)([$¥￥])([\p{L}\p{N}_:-]*)$/iu.exec(text)
+  const match = /(?:^|(?<![A-Za-z0-9_$¥￥]))([$¥￥])([\p{L}\p{N}_:-]*)$/iu.exec(text)
   if (!match) return null
   const triggerChar = match[1]
   const query = match[2]
   if (/^\d+$/.test(query)) return null
-  const startIndex = text.lastIndexOf(triggerChar)
+  const startIndex = text.length - query.length - 1
   return { query: query.toLowerCase(), startIndex, triggerChar }
 }
 
@@ -49,22 +53,109 @@ export function formatInlineDollarAgentRef(agent: Pick<LocalAgentProbeStatus, 'i
   return `$${agentBareHandle(agent.id)} `
 }
 
-function readTextBeforeCaret(editor: HTMLElement): string {
+const BLOCK_TAG_NAMES = new Set(['P', 'DIV', 'LI', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'])
+
+function isOpaqueChipElement(el: Element): boolean {
+  if (el.hasAttribute('data-composer-chip')) return true
+  const ce = el.getAttribute('contenteditable')
+  return ce !== null && ce.toLowerCase() === 'false'
+}
+
+function isInsideOpaqueChip(node: Node, root: HTMLElement): boolean {
+  let cur: Node | null = node.nodeType === Node.ELEMENT_NODE ? node : node.parentNode
+  while (cur && cur !== root) {
+    if (cur.nodeType === Node.ELEMENT_NODE && isOpaqueChipElement(cur as Element)) {
+      return true
+    }
+    cur = cur.parentNode
+  }
+  return false
+}
+
+/**
+ * Serialize editable DOM text before the caret using Lexical-compatible boundaries:
+ * - Non-editable reference/command/quote chips collapse to `\uFFFC` (never leaking inner `$Agent` text)
+ * - `<br>` and block-element transitions emit `\n` (so `$`/`¥` on a new line after English words still triggers)
+ */
+export function readTextBeforeCaret(editor: HTMLElement): string {
   const sel = window.getSelection()
-  if (sel && sel.rangeCount > 0) {
-    const range = sel.getRangeAt(0)
-    if (editor.contains(range.endContainer)) {
-      try {
-        const preRange = document.createRange()
-        preRange.selectNodeContents(editor)
-        preRange.setEnd(range.endContainer, range.endOffset)
-        return preRange.toString()
-      } catch {
-        // fallback below
+  const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null
+  const hasCaret = Boolean(range && editor.contains(range.endContainer))
+  const endContainer = hasCaret ? range!.endContainer : null
+  const endOffset = hasCaret ? range!.endOffset : 0
+
+  let out = ''
+  let reachedCaret = false
+  let sawBlockContent = false
+
+  const walk = (node: Node): void => {
+    if (reachedCaret) return
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      const data = (node as Text).data
+      if (node === endContainer) {
+        out += data.slice(0, endOffset)
+        reachedCaret = true
+      } else {
+        out += data
       }
+      return
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return
+    const el = node as Element
+
+    if (el !== editor && isOpaqueChipElement(el)) {
+      out += '\uFFFC'
+      if (el === endContainer || (endContainer && el.contains(endContainer))) {
+        reachedCaret = true
+      }
+      return
+    }
+
+    if (el.tagName === 'BR') {
+      out += '\n'
+      if (el === endContainer) {
+        reachedCaret = true
+      }
+      return
+    }
+
+    const isBlock = el !== editor && BLOCK_TAG_NAMES.has(el.tagName)
+    if (isBlock) {
+      if (sawBlockContent) {
+        out += '\n'
+      }
+      sawBlockContent = true
+    }
+
+    const children = el.childNodes
+    const limit = el === endContainer ? Math.min(endOffset, children.length) : children.length
+    for (let i = 0; i < limit; i += 1) {
+      walk(children[i])
+      if (reachedCaret) return
+    }
+
+    if (el === endContainer) {
+      reachedCaret = true
     }
   }
-  return editor.textContent ?? ''
+
+  walk(editor)
+  return out
+}
+
+function collectEditableTextNodes(editor: HTMLElement): Text[] {
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
+  const nodes: Text[] = []
+  let current = walker.nextNode()
+  while (current) {
+    if (!isInsideOpaqueChip(current, editor)) {
+      nodes.push(current as Text)
+    }
+    current = walker.nextNode()
+  }
+  return nodes
 }
 
 function selectTrailingCharsBeforeCaret(editor: HTMLElement, charCount: number): Range | null {
@@ -80,13 +171,7 @@ function selectTrailingCharsBeforeCaret(editor: HTMLElement, charCount: number):
     return r
   }
 
-  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
-  const nodes: Text[] = []
-  let current = walker.nextNode()
-  while (current) {
-    nodes.push(current as Text)
-    current = walker.nextNode()
-  }
+  const nodes = collectEditableTextNodes(editor)
   if (nodes.length === 0) return null
 
   let remaining = charCount
@@ -132,13 +217,7 @@ function findLastDollarTokenRange(
   triggerChar?: string,
 ): Range | null {
   const prefixes = triggerChar ? [triggerChar] : TRIGGER_CHARS
-  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
-  const nodes: Text[] = []
-  let current = walker.nextNode()
-  while (current) {
-    nodes.push(current as Text)
-    current = walker.nextNode()
-  }
+  const nodes = collectEditableTextNodes(editor)
   if (nodes.length === 0) return null
 
   const fullText = nodes.map(n => n.data).join('')
@@ -285,6 +364,7 @@ export function DollarAgentOverlay(props: DollarAgentOverlayProps): ReactElement
       try {
         const report = await props.api.probeLocalAgents(force)
         setAgents(report.agents)
+        registerDynamicAgentMeta(report.agents)
       } catch {
         // Non-fatal
       } finally {
@@ -415,6 +495,18 @@ export function DollarAgentOverlay(props: DollarAgentOverlayProps): ReactElement
     }
     const onCompEnd = () => {
       isComposingRef.current = false
+      if (boundEditor) {
+        const ed = boundEditor
+        evaluateEditor(ed)
+        // Re-check after Lexical/DOM commits IME composition (e.g. macOS Shift+4 -> ￥/¥)
+        queueMicrotask(() => {
+          if (boundEditor === ed && !isComposingRef.current) {
+            evaluateEditor(ed)
+          }
+        })
+      }
+    }
+    const onMouseUp = () => {
       if (boundEditor) evaluateEditor(boundEditor)
     }
     const onKeyDownCapture = (e: KeyboardEvent) => {
@@ -459,6 +551,7 @@ export function DollarAgentOverlay(props: DollarAgentOverlayProps): ReactElement
       editorRef.current = editor
       editor.addEventListener('input', onInput)
       editor.addEventListener('keyup', onKeyUp)
+      editor.addEventListener('mouseup', onMouseUp)
       editor.addEventListener('compositionstart', onCompStart)
       editor.addEventListener('compositionend', onCompEnd)
       editor.addEventListener('keydown', onKeyDownCapture, true)
@@ -468,6 +561,7 @@ export function DollarAgentOverlay(props: DollarAgentOverlayProps): ReactElement
       if (!boundEditor) return
       boundEditor.removeEventListener('input', onInput)
       boundEditor.removeEventListener('keyup', onKeyUp)
+      boundEditor.removeEventListener('mouseup', onMouseUp)
       boundEditor.removeEventListener('compositionstart', onCompStart)
       boundEditor.removeEventListener('compositionend', onCompEnd)
       boundEditor.removeEventListener('keydown', onKeyDownCapture, true)
@@ -546,7 +640,7 @@ export function DollarAgentOverlay(props: DollarAgentOverlayProps): ReactElement
             }}
           >
             <span style={{ fontWeight: 650, color: '#0f172a' }}>
-              $ {t('dollarPickerTitle')}
+              {triggerChar} {t('dollarPickerTitle')}
               {readyCount > 0 && (
                 <span style={{ marginLeft: 6, fontWeight: 500, color: '#0f766e' }}>
                   ({readyCount} {t('statusReady')})

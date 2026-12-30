@@ -11,9 +11,12 @@ export interface DollarAgentOverlayProps {
     t?: Translator;
 }
 /**
- * Detect an active `$query` / `¥query` / `￥query` trigger at the end of `text` ONLY when
- * the trigger character is at start-of-string or immediately preceded by whitespace, and
- * ignore numeric currency expressions like `$100` or `¥100`.
+ * Detect an active `$query` / `¥query` / `￥query` trigger at the end of `text`.
+ * Allows triggering at start-of-string, after whitespace, punctuation, CJK characters,
+ * or opaque chip placeholders (`\uFFFC`) so users can invoke `$` / `¥` multiple times
+ * in one prompt (e.g. `$claude 写前端，¥codex 写后端`).
+ * Rejects mid-ASCII-identifier usage (`foo$claude`, `foo¥claude`), repeated symbols
+ * (`$$`, `¥¥`), and numeric currency expressions (`$100`, `¥100`, `￥99`).
  */
 export declare function detectDollarTrigger(text: string): {
     query: string;
@@ -22,6 +25,12 @@ export declare function detectDollarTrigger(text: string): {
 } | null;
 export declare function agentBareHandle(agentId: string): string;
 export declare function formatInlineDollarAgentRef(agent: Pick<LocalAgentProbeStatus, 'id'>): string;
+/**
+ * Serialize editable DOM text before the caret using Lexical-compatible boundaries:
+ * - Non-editable reference/command/quote chips collapse to `\uFFFC` (never leaking inner `$Agent` text)
+ * - `<br>` and block-element transitions emit `\n` (so `$`/`¥` on a new line after English words still triggers)
+ */
+export declare function readTextBeforeCaret(editor: HTMLElement): string;
 export declare function replaceDollarTokenInEditor(editor: HTMLElement, tokenLength: number, replacement: string, query?: string, triggerChar?: string): boolean;
 /**
  * Zero-footprint overlay mounted inside DSH's native `conversation.input.overlay` slot.

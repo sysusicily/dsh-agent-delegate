@@ -10,12 +10,12 @@ import { buildMultiAgentComparison, groupComparableRuns, type MultiAgentComparis
 import { BUILTIN_CUSTOM_AGENT_PRESETS, toCustomAgentConfig, type CustomAgentPreset } from '../shared/presets.js';
 import { type LocalAgentProbeStatus } from '../shared/protocol.js';
 import { ActiveDelegationDock } from './ActiveDelegationDock.js';
-import { AGENT_MENTION_USER_TEXT_ID, AgentMentionChip, agentDelegateUserTextRule, findDraftDelegatedAgent, getAgentDisplayName, resolveMentionedAgentMeta } from './AgentMentionChip.js';
+import { AGENT_MENTION_USER_TEXT_ID, AgentMentionChip, agentDelegateUserTextRule, findAllDraftDelegatedAgents, findDraftDelegatedAgent, getAgentDisplayName, registerDynamicAgentMeta, resolveMentionedAgentMeta, type DraftDelegatedAgentMatch } from './AgentMentionChip.js';
 import { DelegateBar } from './DelegateBar.js';
 import { DelegationRunCard } from './DelegationRunCard.js';
 import { DelegationToolView } from './DelegationToolView.js';
 import { DiffDrawer } from './DiffDrawer.js';
-import { agentBareHandle, detectDollarTrigger, DollarAgentOverlay, formatInlineDollarAgentRef, replaceDollarTokenInEditor } from './DollarAgentOverlay.js';
+import { agentBareHandle, detectDollarTrigger, DollarAgentOverlay, formatInlineDollarAgentRef, readTextBeforeCaret, replaceDollarTokenInEditor } from './DollarAgentOverlay.js';
 import { createTranslator, type Translator } from './i18n.js';
 import { DelegateIcon } from './Icon.js';
 import { buildAgentInstallTaskPrompt, buildAgentLoginTaskPrompt, buildAgentModelConfigPrompt } from './install-prompts.js';
@@ -55,6 +55,6 @@ export declare function launchAgentChatTask(ctx: Context, prompt: string, option
     autoSubmit?: boolean;
 }): Promise<ChatTaskLaunchResult>;
 export declare function apply(ctx: Context): Promise<void>;
-export { ActiveDelegationDock, AGENT_MENTION_USER_TEXT_ID, agentBareHandle, agentDelegateRemote, agentDelegateUserTextRule, AgentMentionChip, applyUaepEvents, buildAgentInstallTaskPrompt, buildAgentLoginTaskPrompt, buildAgentModelConfigPrompt, buildMultiAgentComparison, BUILTIN_CUSTOM_AGENT_PRESETS, clearLocalAgentsViewCache, createTranslator, DelegateBar, DelegateIcon, DelegationRunCard, DelegationToolView, detectDollarTrigger, DiffDrawer, DollarAgentOverlay, findDraftDelegatedAgent, formatInlineDollarAgentRef, getAgentDisplayName, groupComparableRuns, LocalAgentsPage, ModelConfigModal, MultiAgentCompareView, replaceDollarTokenInEditor, resolveMentionedAgentMeta, toCustomAgentConfig, toDelegationMirrorRow, useDelegationRun, };
-export type { AgentDelegateApi, ChatTaskLaunchResult, CustomAgentPreset, MultiAgentComparisonReport, Translator };
+export { ActiveDelegationDock, AGENT_MENTION_USER_TEXT_ID, agentBareHandle, agentDelegateRemote, agentDelegateUserTextRule, AgentMentionChip, applyUaepEvents, buildAgentInstallTaskPrompt, buildAgentLoginTaskPrompt, buildAgentModelConfigPrompt, buildMultiAgentComparison, BUILTIN_CUSTOM_AGENT_PRESETS, clearLocalAgentsViewCache, createTranslator, DelegateBar, DelegateIcon, DelegationRunCard, DelegationToolView, detectDollarTrigger, DiffDrawer, DollarAgentOverlay, findAllDraftDelegatedAgents, findDraftDelegatedAgent, formatInlineDollarAgentRef, getAgentDisplayName, groupComparableRuns, LocalAgentsPage, ModelConfigModal, MultiAgentCompareView, readTextBeforeCaret, registerDynamicAgentMeta, replaceDollarTokenInEditor, resolveMentionedAgentMeta, toCustomAgentConfig, toDelegationMirrorRow, useDelegationRun, };
+export type { AgentDelegateApi, ChatTaskLaunchResult, CustomAgentPreset, DraftDelegatedAgentMatch, MultiAgentComparisonReport, Translator, };
 //# sourceMappingURL=index.d.ts.map

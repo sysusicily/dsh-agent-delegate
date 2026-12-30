@@ -48,15 +48,19 @@ export function isForbiddenCwdUi(path: string): boolean {
 }
 
 /**
- * Detect an active `@query` or `$query` trigger at the end of `text` ONLY when `@`/`$` is at
- * start-of-string or immediately preceded by whitespace (never mid-email like `a@b.com` or `$100`).
+ * Detect an active `@query`, `$query`, `¥query`, or `￥query` trigger at the end of `text`:
+ * - `@` requires start-of-string or preceding whitespace (never mid-email like `a@b.com`).
+ * - `$`/`¥`/`￥` allows start-of-string, whitespace, punctuation, or CJK (e.g. `写前端，¥codex`),
+ *   while rejecting mid-ASCII-word (`foo$claude`, `foo¥claude`), repeated symbols (`$$`), and currency (`$100`, `¥100`).
  */
 export function detectAtTrigger(text: string): { query: string; startIndex: number } | null {
-  const match = /(?:^|\s)([@$])([\p{L}\p{N}_:-]*)$/iu.exec(text)
+  const match = /(?:(?:^|\s)(@)|(?:^|(?<![A-Za-z0-9_$¥￥]))([$¥￥]))([\p{L}\p{N}_:-]*)$/iu.exec(text)
   if (!match) return null
-  if (match[1] === '$' && /^\d+$/.test(match[2])) return null
-  const idx = Math.max(text.lastIndexOf('@'), text.lastIndexOf('$'))
-  return { query: match[2].toLowerCase(), startIndex: idx }
+  const trigger = match[1] ?? match[2]
+  const query = match[3]
+  if (trigger !== '@' && /^\d+$/.test(query)) return null
+  const startIndex = text.length - query.length - 1
+  return { query: query.toLowerCase(), startIndex }
 }
 
 export function DelegateBar(props: DelegateBarProps): ReactElement {

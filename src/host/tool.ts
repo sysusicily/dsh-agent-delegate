@@ -167,7 +167,7 @@ export function createLocalAgentToolDefinition(manager: LocalAgentManager): Host
     name: LOCAL_AGENT_TOOL_NAME,
     environment: 'independent',
     description:
-      'Delegate a task to a locally installed third-party AI agent (workbuddy / claude / codex / cursor / antigravity / qwen / doubao / gemini / opencode / aider / custom:<id>) and return structured summary, changed files, and execution metadata. ONLY call this tool when the user explicitly requests a local agent via $mention, @mention, or a locked delegation target.',
+      'Delegate a task to a locally installed third-party AI agent (workbuddy / claude / codex / cursor / antigravity / qwen / doubao / gemini / opencode / aider / custom:<id>) and return structured summary, changed files, and execution metadata. Supports invoking multiple calls in parallel to assign different tasks to different agents (or the same task for comparison). ONLY call this tool when the user explicitly requests a local agent via $mention, ¥mention, @mention, or a locked delegation target.',
     parameters: {
       type: 'object',
       properties: {

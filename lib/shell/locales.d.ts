@@ -45,7 +45,7 @@ export declare const zh: {
     readonly modelNativeDetected: "本机当前默认";
     readonly dollarPickerTitle: "委托给本地智能体";
     readonly dollarPickerEmpty: "暂无匹配的已就绪智能体";
-    readonly dollarPickerFooter: "选中后本轮任务将委托给该智能体";
+    readonly dollarPickerFooter: "可多次输入 $ 或 ¥ 为不同智能体分配不同任务";
     readonly quotaTitle: "额度与用量";
     readonly quotaRemainingShort: "余";
     readonly quotaCommandHint: "在原生 CLI 中运行该命令查看完整明细";

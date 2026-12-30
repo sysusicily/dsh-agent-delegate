@@ -1,9 +1,9 @@
 /**
  * Session-scoped composer dock banner (`conversation.input.dock`).
  * Zero height when idle; prominently informs the user:
- *  1) While a delegated third-party agent is actively executing (`正在委托 WorkBuddy 执行中…`),
- *     with live elapsed time and a Stop button;
- *  2) While typing a `$agent` mention in the draft before sending (`本轮将委托给 WorkBuddy 执行`).
+ *  1) While one or more delegated third-party agents are actively executing in parallel,
+ *     with live elapsed time and Stop controls;
+ *  2) While typing one or multiple `$agent` / `¥agent` mentions in the draft before sending.
  */
 import { type ReactElement } from 'react';
 import { type Translator } from './i18n.js';

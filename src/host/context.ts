@@ -71,11 +71,73 @@ const MENTION_ALIAS_MAP: Readonly<Record<string, LocalAgentId>> = {
   aider: 'aider',
 }
 
+interface MentionOccurrence {
+  agent: LocalAgentId
+  handle: string
+  start: number
+  end: number
+}
+
+export interface DelegationAssignment {
+  agent: LocalAgentId
+  handle: string
+  task: string
+}
+
+export interface DelegationPlan {
+  mode: 'single' | 'split' | 'shared'
+  sharedContext?: string
+  assignments: DelegationAssignment[]
+}
+
 /**
- * Parse explicit `$mention` or `@mention` targets from user text.
- * Matches `$token` / `@token` ONLY at start-of-string or immediately after whitespace so
- * email addresses (`user@example.com`) and currency amounts (`$100`) are NEVER matched.
- * Supports ASCII and Unicode (Chinese) aliases such as `$千问` / `@千问` and `$豆包` / `@豆包`.
+ * Matches explicit agent mentions:
+ * - `@token` ONLY at start-of-string or after whitespace (never mid-email like `user@example.com`)
+ * - `$token` / `¥token` / `￥token` at start-of-string or after any non-ASCII-word / non-trigger char
+ *   (supports Chinese punctuation & CJK boundaries like `让$claude写前端，¥codex写后端` while still
+ *   rejecting `foo$claude`, `foo¥claude`, `$$`, and numeric currency `$100` / `¥100`).
+ */
+const EXPLICIT_MENTION_RE =
+  /(?:(?:^|\s)(@)|(?<![A-Za-z0-9_$¥￥])([$¥￥]))(?:([a-zA-Z][a-zA-Z0-9_:-]*)|(通义千问|千问|豆包)|([\p{L}\p{N}_:-]+))/gu
+
+function trimTrailingMentionPunctuation(token: string): string {
+  return token.replace(/[.,;:!?，。；：！？]+$/u, '')
+}
+
+function scanExplicitMentionOccurrences(
+  text: string,
+  knownAgentIds: ReadonlySet<string>,
+): MentionOccurrence[] {
+  const occurrences: MentionOccurrence[] = []
+  const re = new RegExp(EXPLICIT_MENTION_RE.source, 'gu')
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text)) !== null) {
+    const trigger = match[1] ?? match[2]
+    const rawHandle = trimTrailingMentionPunctuation(match[3] ?? match[4] ?? match[5] ?? '')
+    if (!rawHandle || /^\d+$/.test(rawHandle)) continue
+    const raw = rawHandle.toLowerCase()
+    const aliasTarget = MENTION_ALIAS_MAP[raw]
+    const mapped = (aliasTarget && knownAgentIds.has(aliasTarget) ? aliasTarget : undefined)
+      ?? (knownAgentIds.has(raw) ? (raw as LocalAgentId) : undefined)
+      ?? (knownAgentIds.has(`custom:${raw}`) ? (`custom:${raw}` as LocalAgentId) : undefined)
+      ?? aliasTarget
+    if (!mapped) continue
+    const triggerOffset = match[0].indexOf(trigger)
+    const start = match.index + Math.max(0, triggerOffset)
+    const end = start + trigger.length + rawHandle.length
+    occurrences.push({
+      agent: mapped,
+      handle: rawHandle,
+      start,
+      end,
+    })
+  }
+  return occurrences
+}
+
+/**
+ * Parse explicit `$mention` / `¥mention` / `￥mention` / `@mention` targets from user text.
+ * Deduplicates repeated agents while preserving first-appearance order.
  */
 export function extractExplicitMentions(
   text: string,
@@ -83,21 +145,106 @@ export function extractExplicitMentions(
 ): LocalAgentId[] {
   const found: LocalAgentId[] = []
   const seen = new Set<string>()
-  const re = /(?:^|\s)[@$¥￥]([\p{L}\p{N}_:-]+)/giu
-  let match: RegExpExecArray | null
-  while ((match = re.exec(text)) !== null) {
-    const raw = match[1].toLowerCase()
-    const aliasTarget = MENTION_ALIAS_MAP[raw]
-    const mapped = (aliasTarget && knownAgentIds.has(aliasTarget) ? aliasTarget : undefined)
-      ?? (knownAgentIds.has(raw) ? (raw as LocalAgentId) : undefined)
-      ?? (knownAgentIds.has(`custom:${raw}`) ? (`custom:${raw}` as LocalAgentId) : undefined)
-      ?? aliasTarget
-    if (mapped && !seen.has(mapped)) {
-      seen.add(mapped)
-      found.push(mapped)
+  for (const occ of scanExplicitMentionOccurrences(text, knownAgentIds)) {
+    if (!seen.has(occ.agent)) {
+      seen.add(occ.agent)
+      found.push(occ.agent)
     }
   }
   return found
+}
+
+const PURE_CONJUNCTION_RE =
+  /^(?:and|or|vs\.?|versus|with|plus|then|compare|和|与|跟|及|以及|还有|加上|对比|比较|并行|同时|并|再|请|让|叫|由)?$/iu
+
+function isPureConjunctionGap(raw: string): boolean {
+  const stripped = raw.replace(/[\s，,、；;：:/&+]+/gu, '').trim()
+  return PURE_CONJUNCTION_RE.test(stripped)
+}
+
+function cleanPreamble(raw: string): string {
+  let out = raw.trim()
+  out = out.replace(/(?:^|[\s，,；;。：:]+)(?:\d+[.、)）]\s*)?$/u, '').trim()
+  out = out.replace(/(?:^|[\s，,；;。：:]+)(?:请|让|叫|由|并行让|同时让|帮我让|分别让|先后让|依次让|请让)$/iu, '').trim()
+  out = out.replace(/[，,、；;：:\s]+$/u, '').trim()
+  return out
+}
+
+function cleanTaskSegment(raw: string, hasNextMention: boolean): string {
+  let out = raw.replace(/^[\s，,、；;：:]+/u, '').trim()
+  if (hasNextMention) {
+    out = out
+      .replace(
+        /(?:[，,；;。、!\n]+\s*|\s+)(?:同时|另外|并且|并|而且|然后|再|接着|顺便|还有|以及|and|also|then)?\s*(?:请|让|叫|由|给|派|委托|委派|交给)?\s*(?:\d+[.、)）]\s*)?$/iu,
+        '',
+      )
+      .replace(/\s+\d+[.、)）]\s*$/u, '')
+      .replace(/[，,、；;：:\s]+$/u, '')
+      .trim()
+  }
+  return out
+}
+
+/**
+ * Parse ordered multi-agent delegation assignments from user text and distinguish:
+ * - `single`: one agent mention
+ * - `shared`: multiple conjunction-linked mentions sharing one task (side-by-side comparison)
+ * - `split`: multiple mentions carrying distinct per-agent tasks (parallel division of labor),
+ *   including assigning different tasks to different agents OR multiple tasks to the same agent.
+ */
+export function extractDelegationAssignments(
+  text: string,
+  knownAgentIds: ReadonlySet<string>,
+): DelegationPlan | undefined {
+  const occurrences = scanExplicitMentionOccurrences(text, knownAgentIds)
+  if (occurrences.length === 0) return undefined
+
+  const sharedContext = cleanPreamble(text.slice(0, occurrences[0].start)) || undefined
+  const groups: Array<{ items: MentionOccurrence[]; task: string }> = []
+  let pending: MentionOccurrence[] = []
+
+  for (let i = 0; i < occurrences.length; i += 1) {
+    const occ = occurrences[i]
+    pending.push(occ)
+    const nextOcc = occurrences[i + 1]
+    const rawGap = text.slice(occ.end, nextOcc ? nextOcc.start : text.length)
+    if (nextOcc && isPureConjunctionGap(rawGap)) {
+      continue
+    }
+    const task = cleanTaskSegment(rawGap, Boolean(nextOcc))
+    groups.push({ items: pending, task })
+    pending = []
+  }
+
+  const nonEmptyGroupTasks = groups.filter(g => g.task.length > 0)
+  const fallbackTask = sharedContext ?? text.trim()
+
+  const assignments: DelegationAssignment[] = []
+  for (const group of groups) {
+    const task = group.task || fallbackTask
+    for (const item of group.items) {
+      assignments.push({
+        agent: item.agent,
+        handle: item.handle,
+        task,
+      })
+    }
+  }
+
+  let mode: DelegationPlan['mode']
+  if (assignments.length === 1) {
+    mode = 'single'
+  } else if (nonEmptyGroupTasks.length >= 2) {
+    mode = 'split'
+  } else {
+    mode = 'shared'
+  }
+
+  return {
+    mode,
+    ...(sharedContext ? { sharedContext } : {}),
+    assignments,
+  }
 }
 
 function latestUserTurn(
@@ -139,6 +286,7 @@ function latestUserTurn(
 export interface ExplicitRouteResolution {
   targets: LocalAgentId[]
   source: 'mention' | 'locked' | 'none'
+  plan?: DelegationPlan
   cwd?: string
   permissionMode?: ExplicitDelegationMetadata['permissionMode']
   resumeSession?: boolean
@@ -148,7 +296,7 @@ export interface ExplicitRouteResolution {
 /**
  * Resolve explicit delegation targets for the current turn.
  * Priority:
- *  1. Explicit `@mention` in latest user message (overrides locked capsule for this turn only; supports multiple mentions).
+ *  1. Explicit `$mention` / `¥mention` / `@mention` in latest user message (overrides locked capsule for this turn only; supports multiple mentions & split tasks).
  *  2. Locked capsule metadata from Composer (session-scoped or message-scoped).
  *  3. Otherwise returns `{ targets: [], source: 'none' }` — NEVER delegates implicitly.
  */
@@ -159,11 +307,20 @@ export function resolveExplicitRoute(
   sessionMeta?: ExplicitDelegationMetadata,
 ): ExplicitRouteResolution {
   const effectiveMeta = { ...sessionMeta, ...turnMeta }
-  const mentions = extractExplicitMentions(latestText, knownAgentIds)
-  if (mentions.length > 0) {
+  const plan = extractDelegationAssignments(latestText, knownAgentIds)
+  if (plan && plan.assignments.length > 0) {
+    const targets: LocalAgentId[] = []
+    const seen = new Set<string>()
+    for (const a of plan.assignments) {
+      if (!seen.has(a.agent)) {
+        seen.add(a.agent)
+        targets.push(a.agent)
+      }
+    }
     return {
-      targets: mentions,
+      targets,
       source: 'mention',
+      plan,
       cwd: effectiveMeta.cwd,
       permissionMode: effectiveMeta.permissionMode,
       resumeSession: effectiveMeta.resumeSession,
@@ -187,10 +344,32 @@ function buildDelegationDirective(route: ExplicitRouteResolution): string {
   const lines = [
     '<system-reminder>',
     DELEGATION_CONTEXT_MARKER,
-    route.targets.length > 1
-      ? `The user explicitly delegated this turn to multiple local third-party agents (${route.targets.join(', ')}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` in parallel—once for each target agent—as your FIRST action with the user's complete task, then compare their outputs side-by-side (highlighting shared agreements, key divergences, overlapping file edits, and a recommended synthesis).`
-      : `The user explicitly delegated this turn to local third-party agent \`${route.targets[0]}\` (source: ${route.source}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` with \`agent: "${route.targets[0]}"\` as your FIRST action instead of handling the task directly with other tools. Pass the user's complete request (preserving all document references, file paths, and instructions) in \`prompt\`. Do NOT answer directly or call alternative tools before delegating to \`${route.targets[0]}\`. After \`${LOCAL_AGENT_TOOL_NAME}\` completes, concisely report the delegated agent's outcome to the user.`,
   ]
+
+  if (route.plan && route.plan.mode === 'split' && route.plan.assignments.length > 1) {
+    lines.push(
+      `The user explicitly delegated multiple distinct tasks in this turn (${route.plan.assignments.length} delegations across: ${route.targets.join(', ')}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` in parallel—once for EACH assignment below—as your FIRST action instead of doing the work yourself.`,
+    )
+    if (route.plan.sharedContext) {
+      lines.push(`Shared context from the user's message: ${route.plan.sharedContext}`)
+    }
+    lines.push('Assigned delegations (give each agent ONLY its own assigned task plus any relevant shared context, file paths, or document references — do NOT mix unrelated subtasks from other agents into its prompt):')
+    route.plan.assignments.forEach((item, idx) => {
+      lines.push(`${idx + 1}. \`agent: "${item.agent}"\` -> ${item.task}`)
+    })
+    lines.push(
+      `Do NOT answer directly or call alternative tools before delegating all ${route.plan.assignments.length} tasks. After all \`${LOCAL_AGENT_TOOL_NAME}\` calls complete, clearly summarize each agent's completed outcome and integrate any deliverables for the user.`,
+    )
+  } else if (route.targets.length > 1) {
+    lines.push(
+      `The user explicitly delegated this turn to multiple local third-party agents (${route.targets.join(', ')}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` in parallel—once for each target agent—as your FIRST action with the user's complete task, then compare their outputs side-by-side (highlighting shared agreements, key divergences, overlapping file edits, and a recommended synthesis).`,
+    )
+  } else {
+    lines.push(
+      `The user explicitly delegated this turn to local third-party agent \`${route.targets[0]}\` (source: ${route.source}). You MUST immediately invoke \`${LOCAL_AGENT_TOOL_NAME}\` with \`agent: "${route.targets[0]}"\` as your FIRST action instead of handling the task directly with other tools. Pass the user's complete request (preserving all document references, file paths, and instructions) in \`prompt\`. Do NOT answer directly or call alternative tools before delegating to \`${route.targets[0]}\`. After \`${LOCAL_AGENT_TOOL_NAME}\` completes, concisely report the delegated agent's outcome to the user.`,
+    )
+  }
+
   if (route.cwd) lines.push(`Use \`cwd: "${route.cwd}"\`.`)
   if (route.permissionMode) lines.push(`Use \`permissionMode: "${route.permissionMode}"\`.`)
   if (typeof route.resumeSession === 'boolean') lines.push(`Use \`resumeSession: ${route.resumeSession}\`.`)

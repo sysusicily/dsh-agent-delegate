@@ -19,10 +19,13 @@ import {
   AGENT_MENTION_USER_TEXT_ID,
   AgentMentionChip,
   agentDelegateUserTextRule,
+  findAllDraftDelegatedAgents,
   findDraftDelegatedAgent,
   getAgentDisplayName,
+  registerDynamicAgentMeta,
   resolveMentionedAgentMeta,
   type AgentMentionUserTextNode,
+  type DraftDelegatedAgentMatch,
 } from './AgentMentionChip.js'
 import { DelegateBar } from './DelegateBar.js'
 import { DelegationRunCard } from './DelegationRunCard.js'
@@ -33,6 +36,7 @@ import {
   detectDollarTrigger,
   DollarAgentOverlay,
   formatInlineDollarAgentRef,
+  readTextBeforeCaret,
   replaceDollarTokenInEditor,
 } from './DollarAgentOverlay.js'
 import { createTranslator, type Translator } from './i18n.js'
@@ -227,7 +231,14 @@ export function findDollarTokenSpanInDraft(
   const lowerDraft = draft.toLowerCase()
   const candidates: Array<{ detectStart: number; detectEnd: number }> = []
 
-  const collectMatches = (needle: string): void => {
+  const isBoundaryBefore = (idx: number): boolean => {
+    if (idx <= 0) return true
+    if (chips.some(c => c.length > 0 && c.offset + c.length === idx)) return true
+    const prev = draft[idx - 1]
+    return !/[A-Za-z0-9_$¥￥]/.test(prev)
+  }
+
+  const collectMatches = (needle: string, requireBoundary: boolean): void => {
     if (needle.length === 0) return
     const lowerNeedle = needle.toLowerCase()
     let searchFrom = 0
@@ -235,7 +246,7 @@ export function findDollarTokenSpanInDraft(
       const idx = lowerDraft.indexOf(lowerNeedle, searchFrom)
       if (idx < 0) break
       const end = idx + lowerNeedle.length
-      if (!overlapsAnyChip(idx, end, chips)) {
+      if (!overlapsAnyChip(idx, end, chips) && (!requireBoundary || isBoundaryBefore(idx))) {
         candidates.push({
           detectStart: clipboardOffsetToDetectOffset(idx, chips),
           detectEnd: clipboardOffsetToDetectOffset(end, chips),
@@ -246,11 +257,21 @@ export function findDollarTokenSpanInDraft(
   }
 
   for (const prefix of prefixes) {
-    collectMatches(`${prefix}${query}`)
+    collectMatches(`${prefix}${query}`, true)
+  }
+  if (candidates.length === 0) {
+    for (const prefix of prefixes) {
+      collectMatches(`${prefix}${query}`, false)
+    }
   }
   if (candidates.length === 0 && query.length > 0) {
     for (const prefix of prefixes) {
-      collectMatches(prefix)
+      collectMatches(prefix, true)
+    }
+  }
+  if (candidates.length === 0 && query.length > 0) {
+    for (const prefix of prefixes) {
+      collectMatches(prefix, false)
     }
   }
   if (candidates.length === 0) return null
@@ -776,6 +797,7 @@ export {
   detectDollarTrigger,
   DiffDrawer,
   DollarAgentOverlay,
+  findAllDraftDelegatedAgents,
   findDraftDelegatedAgent,
   formatInlineDollarAgentRef,
   getAgentDisplayName,
@@ -783,10 +805,19 @@ export {
   LocalAgentsPage,
   ModelConfigModal,
   MultiAgentCompareView,
+  readTextBeforeCaret,
+  registerDynamicAgentMeta,
   replaceDollarTokenInEditor,
   resolveMentionedAgentMeta,
   toCustomAgentConfig,
   toDelegationMirrorRow,
   useDelegationRun,
 }
-export type { AgentDelegateApi, ChatTaskLaunchResult, CustomAgentPreset, MultiAgentComparisonReport, Translator }
+export type {
+  AgentDelegateApi,
+  ChatTaskLaunchResult,
+  CustomAgentPreset,
+  DraftDelegatedAgentMatch,
+  MultiAgentComparisonReport,
+  Translator,
+}

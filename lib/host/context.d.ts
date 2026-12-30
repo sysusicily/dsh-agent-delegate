@@ -43,16 +43,33 @@ export interface StepDecision {
     messages: ContextMessage[];
 }
 export type StepListener = (payload: PreStepPayload, next: () => Promise<StepDecision>) => Promise<StepDecision>;
+export interface DelegationAssignment {
+    agent: LocalAgentId;
+    handle: string;
+    task: string;
+}
+export interface DelegationPlan {
+    mode: 'single' | 'split' | 'shared';
+    sharedContext?: string;
+    assignments: DelegationAssignment[];
+}
 /**
- * Parse explicit `$mention` or `@mention` targets from user text.
- * Matches `$token` / `@token` ONLY at start-of-string or immediately after whitespace so
- * email addresses (`user@example.com`) and currency amounts (`$100`) are NEVER matched.
- * Supports ASCII and Unicode (Chinese) aliases such as `$千问` / `@千问` and `$豆包` / `@豆包`.
+ * Parse explicit `$mention` / `¥mention` / `￥mention` / `@mention` targets from user text.
+ * Deduplicates repeated agents while preserving first-appearance order.
  */
 export declare function extractExplicitMentions(text: string, knownAgentIds: ReadonlySet<string>): LocalAgentId[];
+/**
+ * Parse ordered multi-agent delegation assignments from user text and distinguish:
+ * - `single`: one agent mention
+ * - `shared`: multiple conjunction-linked mentions sharing one task (side-by-side comparison)
+ * - `split`: multiple mentions carrying distinct per-agent tasks (parallel division of labor),
+ *   including assigning different tasks to different agents OR multiple tasks to the same agent.
+ */
+export declare function extractDelegationAssignments(text: string, knownAgentIds: ReadonlySet<string>): DelegationPlan | undefined;
 export interface ExplicitRouteResolution {
     targets: LocalAgentId[];
     source: 'mention' | 'locked' | 'none';
+    plan?: DelegationPlan;
     cwd?: string;
     permissionMode?: ExplicitDelegationMetadata['permissionMode'];
     resumeSession?: boolean;
@@ -61,7 +78,7 @@ export interface ExplicitRouteResolution {
 /**
  * Resolve explicit delegation targets for the current turn.
  * Priority:
- *  1. Explicit `@mention` in latest user message (overrides locked capsule for this turn only; supports multiple mentions).
+ *  1. Explicit `$mention` / `¥mention` / `@mention` in latest user message (overrides locked capsule for this turn only; supports multiple mentions & split tasks).
  *  2. Locked capsule metadata from Composer (session-scoped or message-scoped).
  *  3. Otherwise returns `{ targets: [], source: 'none' }` — NEVER delegates implicitly.
  */
