@@ -13,7 +13,7 @@
   <p>
     <a href="https://github.com/sysusicily/dsh-agent-delegate/stargazers"><img src="https://img.shields.io/github/stars/sysusicily/dsh-agent-delegate?style=flat-square" alt="Stars" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-11654f?style=flat-square" alt="License: Apache-2.0" /></a>
-    <a href="https://github.com/sysusicily/dsh-agent-delegate/releases"><img src="https://img.shields.io/badge/version-0.1.0-0f8a6c?style=flat-square" alt="Version 0.1.0" /></a>
+    <a href="https://www.npmjs.com/package/@sysusicily/dsh-agent-delegate"><img src="https://img.shields.io/npm/v/@sysusicily/dsh-agent-delegate?style=flat-square&color=0f8a6c" alt="npm version" /></a>
     <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5-3b5bdb?style=flat-square" alt="DSH >= 0.2.2-rc.5" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
   </p>
@@ -81,10 +81,10 @@ flowchart LR
 
 > **还没装 DeepSeek Harness？** 在 Node.js ≥ 20 下运行 `npx @deepseek-ai/dsh web` 即可免安装体验 Web 工作台。请务必通过 `dsh plugin add`（或 DSH 左侧栏 **插件 → 添加插件**）安装；修改 Desktop 插件前请先退出桌面端应用。
 
-### 方式 1：GitHub 一行直装（推荐，仓库已含预构建 `lib/`）
+### 方式 1：npm 包名直装（推荐，支持在 DSH 插件页查看版本与更新）
 ```bash
-# 1. 直接安装到 DeepSeek Harness（无需本机编译）
-dsh plugin --profile web add github:sysusicily/dsh-agent-delegate
+# 1. 按包名安装到 DeepSeek Harness
+dsh plugin --profile web add @sysusicily/dsh-agent-delegate
 
 # 2. 启动 DSH Web（桌面端请重启 App）
 dsh web
@@ -93,12 +93,17 @@ dsh web
 #    @claude 帮我审查 ./src 下的鉴权中间件
 ```
 
-### 方式 2：DSH 图形界面零命令行安装
+### 方式 2：GitHub 直装（仓库已含预构建 `lib/`）
+```bash
+dsh plugin --profile web add github:sysusicily/dsh-agent-delegate
+```
+
+### 方式 3：DSH 图形界面零命令行安装
 1. 在 DSH 左侧栏点击 **插件 → 添加插件**。
-2. 粘贴 `https://github.com/sysusicily/dsh-agent-delegate` 并点击 **安装**。
+2. 输入 `@sysusicily/dsh-agent-delegate`（或粘贴 `https://github.com/sysusicily/dsh-agent-delegate`）并点击 **安装**。
 3. 打开左侧栏 **智能体委托** 探测本机就绪智能体，或直接在输入框 `@claude` / `@codex` / `@workbuddy`。
 
-### 方式 3：从源码本地联调
+### 方式 4：从源码本地联调
 ```bash
 git clone https://github.com/sysusicily/dsh-agent-delegate.git
 cd dsh-agent-delegate
@@ -143,7 +148,7 @@ dsh-agent-delegate/
 │   ├── host/                        # Cordis 入口、RPC、工具、显式路由、队列/审批/Worktree、探测、桥接、沙箱、Diff 与 adapters/
 │   └── shell/                       # DelegateBar、DelegationRunCard、DiffDrawer、LocalAgentsPage、MultiAgentCompareView、事件归约与双语文案
 ├── tests/ & e2e/                    # Vitest 单元测试与 Playwright 端到端测试
-└── scripts/                         # build.mjs、dev-web.sh、check-boundary.mjs 与 publish-dsh-market.sh
+└── scripts/                         # build.mjs、dev-web.sh、check-boundary.mjs、publish-npm.sh 与 publish-dsh-market.sh
 ```
 
 ```bash
@@ -160,6 +165,9 @@ cp .env.example .env && pnpm run dev:web    # 或 pnpm run start:web（支持 --
 
 # 卸载
 dsh plugin --profile <profile> remove @sysusicily/dsh-agent-delegate
+
+# 一键发布到 npm（自动递增 patch 版本、类型检查、边界校验、测试、构建并推送）
+./scripts/publish-npm.sh
 
 # 发布到 dsh-market（需提前 gh auth login 并推送源码）
 pnpm run publish:dsh-market:dry

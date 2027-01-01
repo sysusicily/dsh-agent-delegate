@@ -13,7 +13,7 @@
   <p>
     <a href="https://github.com/sysusicily/dsh-agent-delegate/stargazers"><img src="https://img.shields.io/github/stars/sysusicily/dsh-agent-delegate?style=flat-square" alt="Stars" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-11654f?style=flat-square" alt="License: Apache-2.0" /></a>
-    <a href="https://github.com/sysusicily/dsh-agent-delegate/releases"><img src="https://img.shields.io/badge/version-0.1.0-0f8a6c?style=flat-square" alt="Version 0.1.0" /></a>
+    <a href="https://www.npmjs.com/package/@sysusicily/dsh-agent-delegate"><img src="https://img.shields.io/npm/v/@sysusicily/dsh-agent-delegate?style=flat-square&color=0f8a6c" alt="npm version" /></a>
     <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5-3b5bdb?style=flat-square" alt="DSH >= 0.2.2-rc.5" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 20" />
   </p>
@@ -81,10 +81,10 @@ flowchart LR
 
 > **New to DeepSeek Harness?** Launch a zero-install Web workbench first with `npx @deepseek-ai/dsh web` (Node.js ≥ 20). Always install DSH plugins via `dsh plugin add` (or DSH UI **Plugins → Add Plugin**); `pnpm add` does not activate plugins. Quit DSH Desktop before modifying `--profile desktop`.
 
-### Option 1: Direct GitHub Install (Recommended — prebuilt `lib/` included)
+### Option 1: Install from npm (Recommended — supports version list & updates in DSH UI)
 ```bash
-# 1. Install into DeepSeek Harness (no local compile required)
-dsh plugin --profile web add github:sysusicily/dsh-agent-delegate
+# 1. Install by package name into DeepSeek Harness
+dsh plugin --profile web add @sysusicily/dsh-agent-delegate
 
 # 2. Launch DSH Web (or restart DSH Desktop)
 dsh web
@@ -93,12 +93,17 @@ dsh web
 #    @claude review the auth middleware in ./src
 ```
 
-### Option 2: Zero-CLI Install via DSH UI
+### Option 2: Direct GitHub Install (prebuilt `lib/` included)
+```bash
+dsh plugin --profile web add github:sysusicily/dsh-agent-delegate
+```
+
+### Option 3: Zero-CLI Install via DSH UI
 1. Open **Plugins → Add Plugin** in the DSH left sidebar.
-2. Paste `https://github.com/sysusicily/dsh-agent-delegate` and click **Install**.
+2. Search/enter `@sysusicily/dsh-agent-delegate` (or paste `https://github.com/sysusicily/dsh-agent-delegate`) and click **Install**.
 3. Open **Agent Delegate** in the left sidebar to probe ready local agents, or mention `@claude` / `@codex` / `@workbuddy` right in chat.
 
-### Option 3: From Source (Local Development)
+### Option 4: From Source (Local Development)
 ```bash
 git clone https://github.com/sysusicily/dsh-agent-delegate.git
 cd dsh-agent-delegate
@@ -143,7 +148,7 @@ dsh-agent-delegate/
 │   ├── host/                        # Cordis entry, RPC, tool, explicit router, manager, probe, bridge-runtime, sandbox, diff-capture & adapters/
 │   └── shell/                       # DelegateBar, DelegationRunCard, DiffDrawer, LocalAgentsPage, MultiAgentCompareView, mirror & zh/en locales
 ├── tests/ & e2e/                    # Vitest unit/adapter/UI tests & Playwright E2E flows
-└── scripts/                         # build.mjs, dev-web.sh, check-boundary.mjs & publish-dsh-market.sh
+└── scripts/                         # build.mjs, dev-web.sh, check-boundary.mjs, publish-npm.sh & publish-dsh-market.sh
 ```
 
 ```bash
@@ -160,6 +165,9 @@ cp .env.example .env && pnpm run dev:web    # or pnpm run start:web (supports --
 
 # Uninstall
 dsh plugin --profile <profile> remove @sysusicily/dsh-agent-delegate
+
+# Publish to npm (auto-bumps patch version, typechecks, checks boundary, tests, builds, and publishes)
+./scripts/publish-npm.sh
 
 # Publish to dsh-market (requires gh auth login & committed source)
 pnpm run publish:dsh-market:dry

@@ -5,7 +5,14 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sysusicily/dsh-agent-delegate.git"
+    "url": "git+https://github.com/sysusicily/dsh-agent-delegate.git"
+  },
+  "homepage": "https://github.com/sysusicily/dsh-agent-delegate#readme",
+  "bugs": {
+    "url": "https://github.com/sysusicily/dsh-agent-delegate/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "type": "module",
   "icon": "./icon.svg",
@@ -62,6 +69,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test --config playwright.config.ts",
+    "publish:npm": "bash scripts/publish-npm.sh",
+    "publish:npm:dry": "bash scripts/publish-npm.sh --dry-run",
     "publish:dsh-market": "bash scripts/publish-dsh-market.sh",
     "publish:dsh-market:dry": "bash scripts/publish-dsh-market.sh --dry-run"
   },
